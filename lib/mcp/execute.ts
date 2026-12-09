@@ -1,6 +1,6 @@
 import { matchOperation as catalogMatch, pathWords } from "@/lib/catalog";
 import { config } from "@/lib/config";
-import { type AuditContext, createGenesysRequester, type MatchOperation } from "@/lib/genesys/request";
+import { type AuditContext, type BeforeState, createGenesysRequester, type MatchOperation } from "@/lib/genesys/request";
 import { runInSandbox } from "@/lib/sandbox";
 import { redactSecrets, resolveSecretRefs } from "@/lib/secrets/resolve";
 import type { AccessClaims } from "@/lib/session";
@@ -40,7 +40,9 @@ export type ExecuteOutcome = {
   value?: unknown;
   error?: string;
   logs: string[];
-  calls: { method: string; path: string; status: number | null }[];
+  calls: { method: string; path: string; status: number | null; beforeState?: true }[];
+  /** execute_write: what each PUT, PATCH and DELETE replaced, in call order. Never part of value, never seen by the code. */
+  beforeState: BeforeState[];
   durationMs: number;
 };
 
@@ -97,7 +99,8 @@ export async function executeCode(session: AccessClaims, code: string, mode: "re
     value: usedSecrets.length ? redactValue(result.value, usedSecrets) : result.value,
     error: result.error === undefined ? undefined : redact(result.error),
     logs: result.logs.map(redact),
-    calls: requester.calls.map((c) => ({ method: c.method, path: c.path, status: c.status })),
+    calls: requester.calls.map((c) => ({ method: c.method, path: c.path, status: c.status, ...(c.beforeState ? { beforeState: true as const } : {}) })),
+    beforeState: usedSecrets.length ? (redactValue(requester.beforeStates, usedSecrets) as BeforeState[]) : [...requester.beforeStates],
     durationMs: result.durationMs,
   };
 }

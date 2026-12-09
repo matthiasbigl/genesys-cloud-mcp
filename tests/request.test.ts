@@ -77,7 +77,7 @@ describe("createGenesysRequester", () => {
   it("sends a JSON body", async () => {
     const { requester, fetchImpl } = setup({ mode: "write" });
     await requester.request({ method: "PATCH", path: "/api/v2/users/abc", body: { name: "N" } });
-    const init = fetchImpl.mock.calls[0]![1]!;
+    const init = fetchImpl.mock.calls.at(-1)![1]!;
     expect(init.body).toBe('{"name":"N"}');
     expect((init.headers as Record<string, string>)["Content-Type"]).toBe("application/json");
   });
@@ -207,9 +207,9 @@ describe("createGenesysRequester", () => {
   });
 
   it("never retries a write after a 503, which may already have been applied", async () => {
-    const { requester, fetchImpl } = setup({ mode: "write", respond: () => json({}, { status: 503 }) });
+    const { requester, fetchImpl } = setup({ mode: "write", respond: (_url, init) => json({}, { status: init.method === "DELETE" ? 503 : 200 }) });
     expect((await requester.request({ method: "DELETE", path: "/api/v2/users/a" })).status).toBe(503);
-    expect(fetchImpl).toHaveBeenCalledTimes(1);
+    expect(fetchImpl.mock.calls.filter(([, init]) => init?.method === "DELETE")).toHaveLength(1);
   });
 
   it("gives up after two retries and returns the 429", async () => {

@@ -64,12 +64,22 @@ function json(value: unknown): string {
   return JSON.stringify(value, null, 1);
 }
 
+const BEFORE_STATE_HEADER =
+  "beforeState: what each PUT, PATCH and DELETE replaced, read by the server with a GET just before it; not part of the result. " +
+  "To roll back, GET the object for its current version, then PUT the before state back with that version. " +
+  "A DELETE cannot be truly undone: a recreated object gets a new id.";
+
 function renderOutcome(s: AccessClaims, o: ExecuteOutcome) {
   const parts = [where(s)];
-  if (o.calls.length) parts.push(`API calls: ${o.calls.map((c) => `${c.method} ${c.path} → ${c.status ?? "failed"}`).join("; ")}`);
+  if (o.calls.length) {
+    parts.push(`API calls: ${o.calls.map((c) => `${c.method} ${c.path} → ${c.status ?? "failed"}${c.beforeState ? " (before-state read)" : ""}`).join("; ")}`);
+  }
   if (o.logs.length) parts.push(`Logs:\n${o.logs.join("\n")}`);
   parts.push(o.ok ? `Result:\n${json(o.value ?? null)}` : `Error: ${o.error}`);
-  return text(parts.join("\n\n"), !o.ok);
+  const out = text(parts.join("\n\n"), !o.ok);
+  // Its own block with its own cap (maxBeforeStateBytes), so neither it nor the result cuts the other.
+  if (o.beforeState.length) out.content.push({ type: "text", text: `${BEFORE_STATE_HEADER}\n${json(o.beforeState)}` });
+  return out;
 }
 
 const CODE_HELP =
@@ -95,6 +105,8 @@ const WRITE_HELP =
   "A run acts in one org only, so copying between orgs takes two runs. Example, an Architect flow from DEV to PROD: run 1 in DEV POSTs /api/v2/flows/export/jobs (a write in the catalog, so execute_write; execute can read a job already started), " +
   "polls GET /api/v2/flows/export/jobs/{jobId} until downloadUrl is set, and returns genesys.handle(downloadUrl); run 2 in PROD (execute_write) POSTs /api/v2/flows/jobs, " +
   "then transfer({ from: handle, to: presignedUrl, headers }) and polls GET /api/v2/flows/jobs/{jobId}. Data tables the same way: downloadURI of the export job, uploadURI with uploadHeaders of the import job. " +
+  "Before each PUT, PATCH or DELETE the server GETs the same path and returns what was there in a separate beforeState section of the result (up to 50 KB in all); the code does not see it. " +
+  "To roll back, GET the object for its current version (Genesys uses optimistic version numbers), then PUT the before state back with it. A DELETE cannot be truly undone: a recreated object gets a new id. " +
   "Writes that change roles, grants, OAuth clients, trusts, credentials, passwords, identity providers or org security settings are always refused.";
 
 export function registerTools(server: McpServer): void {

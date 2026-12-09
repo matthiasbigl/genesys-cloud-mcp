@@ -18,7 +18,15 @@ export type CallLogEntry = {
   attempts: number;
   durationMs: number;
   error?: string;
+  /** A GET the bridge sent on its own, before a PUT, PATCH or DELETE, to read what the write replaces. */
+  beforeState?: true;
 };
+
+/**
+ * What a PUT, PATCH or DELETE replaced: the write's method, path and operationId, and the status
+ * and body of a GET on the same path just before it. before is a string when there is none to give.
+ */
+export type BeforeState = { method: string; path: string; operationId: string; status: number | null; before: unknown };
 
 /** Who a run acts for, for the audit log. The org it acts in is the session's orgId. */
 export type AuditContext = { tool: string; userId: string; homeOrgId: string };
@@ -43,6 +51,8 @@ export type AuditLine = {
   durationMs: number;
   refused?: true;
   reason?: string;
+  /** A GET the bridge sent itself to read the state a write replaces; the code never asked for it. */
+  beforeState?: true;
 };
 
 export type GenesysRequester = {
@@ -51,6 +61,8 @@ export type GenesysRequester = {
   transfer(input: unknown): Promise<TransferResponse>;
   handle(input: unknown): Promise<string>;
   readonly calls: readonly CallLogEntry[];
+  /** In execute_write, one entry per PUT, PATCH or DELETE that was sent, in call order. */
+  readonly beforeStates: readonly BeforeState[];
 };
 
 export const REQUEST_LIMITS = {
@@ -69,6 +81,7 @@ export const REQUEST_LIMITS = {
   transferMaxBytes: 50 * 1024 * 1024,
   transferTimeoutMs: 50_000,
   handleTtlSeconds: 15 * 60,
+  maxBeforeStateBytes: 50 * 1024,
   timeoutMs: 20_000,
   maxRetries: 2,
   maxRetryAfterMs: 5_000,
@@ -100,6 +113,8 @@ export const WRITE_DENYLIST = [
 const RETRYABLE_STATUS = new Set([429, 503]);
 const SAFE_RESPONSE_HEADERS = ["content-type", "inin-correlation-id", "retry-after"] as const;
 const UPLOAD_PREFIX = "/uploads/v2/";
+/** Writes whose target the bridge reads first, so the agent and the person can see what was there and put it back. */
+const BEFORE_STATE_METHODS = new Set(["PUT", "PATCH", "DELETE"]);
 /** What genesys.handle returns: a sealed source URL for genesys.transfer in a later run. */
 export const HANDLE_PREFIX = "gctransfer.";
 
@@ -506,6 +521,8 @@ export function createGenesysRequester(opts: {
   fetchImpl?: typeof fetch;
   maxCalls?: number;
   maxConcurrent?: number;
+  /** The most bytes of before-state one run gives back, over all entries. */
+  maxBeforeStateBytes?: number;
   signal?: AbortSignal;
   /** Extra denylist prefixes (WRITE_DENY_EXTRA). The built-in list always applies. */
   denyExtra?: readonly string[];
@@ -524,6 +541,9 @@ export function createGenesysRequester(opts: {
   const limit = createLimiter(opts.maxConcurrent ?? REQUEST_LIMITS.maxConcurrent);
   const words = opts.pathWords ?? new Set<string>();
   const calls: CallLogEntry[] = [];
+  const beforeStates: BeforeState[] = [];
+  const beforeBudget = opts.maxBeforeStateBytes ?? REQUEST_LIMITS.maxBeforeStateBytes;
+  let beforeBytes = 0;
   const seenUrls = new Set<string>();
   const transferMax = opts.transferMaxBytes ?? REQUEST_LIMITS.transferMaxBytes;
   let started = 0;
@@ -561,6 +581,7 @@ export function createGenesysRequester(opts: {
           : { path: line.path ?? null }),
       status: line.status ?? null,
       durationMs,
+      ...(line.beforeState ? { beforeState: true as const } : {}),
       ...(line.refused ? { refused: true as const, reason: line.reason } : {}),
     };
     (opts.audit.write ?? ((l: string) => console.log(l)))(JSON.stringify(out));
@@ -625,43 +646,20 @@ export function createGenesysRequester(opts: {
     const payload = form ? encodeForm(form) : encodeBody(method, body);
 
     start(line);
+    const before = mode === "write" && !upload && BEFORE_STATE_METHODS.has(method) ? planBeforeState(method, path, match) : null;
     const entry: CallLogEntry = { method, path, operationId: match.operationId, status: null, attempts: 0, durationMs: 0 };
     calls.push(entry);
-    const t0 = performance.now();
+    let t0 = performance.now();
     try {
       return await limit(async () => {
-        for (;;) {
-          entry.attempts++;
-          const headers: Record<string, string> = {
-            Authorization: `Bearer ${session.gat}`,
-            Accept: "application/json",
-          };
-          if (typeof payload === "string") headers["Content-Type"] = "application/json";
-          const timeout = AbortSignal.timeout(REQUEST_LIMITS.timeoutMs);
-          const signal = opts.signal ? AbortSignal.any([opts.signal, timeout]) : timeout;
-          let response: Response;
-          try {
-            response = await fetchImpl(url, { method, headers, body: payload, redirect: "error", signal, cache: "no-store" });
-          } catch (error) {
-            fail(describeFetchError(error));
-          }
-          const retryable = match.readOnly ? RETRYABLE_STATUS.has(response.status) : response.status === 429;
-          if (retryable && entry.attempts <= REQUEST_LIMITS.maxRetries) {
-            await response.body?.cancel().catch(() => {});
-            await sleep(retryDelayMs(response.headers.get("retry-after")), opts.signal);
-            continue;
-          }
-          let text: string;
-          try {
-            text = new TextDecoder().decode(await readCapped(response));
-          } catch (error) {
-            fail(describeFetchError(error));
-          }
-          entry.status = line.status = response.status;
-          const parsed = parseBody(text, response.headers.get("content-type") ?? "");
-          collectUrls(parsed, seenUrls);
-          return { status: response.status, body: parsed, headers: safeHeaders(response.headers) };
+        if (before) {
+          await readBeforeState(before, path, r);
+          t0 = performance.now();
         }
+        const response = await exchange(url, method, payload, match.readOnly, entry);
+        line.status = response.status;
+        collectUrls(response.body, seenUrls);
+        return response;
       });
     } catch (error) {
       entry.error = redact(error instanceof GenesysRequestError ? error.message : "request failed", [session.gat]);
@@ -669,6 +667,94 @@ export function createGenesysRequester(opts: {
     } finally {
       entry.durationMs = Math.round(performance.now() - t0);
     }
+  }
+
+  /** One HTTP exchange with the API, retried on 429 (and 503 for a read). Sets entry's attempts and status. */
+  async function exchange(url: URL, method: string, payload: string | FormData | undefined, readOnly: boolean, entry: CallLogEntry): Promise<GenesysResponse> {
+    for (;;) {
+      entry.attempts++;
+      const headers: Record<string, string> = {
+        Authorization: `Bearer ${session.gat}`,
+        Accept: "application/json",
+      };
+      if (typeof payload === "string") headers["Content-Type"] = "application/json";
+      const timeout = AbortSignal.timeout(REQUEST_LIMITS.timeoutMs);
+      const signal = opts.signal ? AbortSignal.any([opts.signal, timeout]) : timeout;
+      let response: Response;
+      try {
+        response = await fetchImpl(url, { method, headers, body: payload, redirect: "error", signal, cache: "no-store" });
+      } catch (error) {
+        fail(describeFetchError(error));
+      }
+      const retryable = readOnly ? RETRYABLE_STATUS.has(response.status) : response.status === 429;
+      if (retryable && entry.attempts <= REQUEST_LIMITS.maxRetries) {
+        await response.body?.cancel().catch(() => {});
+        await sleep(retryDelayMs(response.headers.get("retry-after")), opts.signal);
+        continue;
+      }
+      let text: string;
+      try {
+        text = new TextDecoder().decode(await readCapped(response));
+      } catch (error) {
+        fail(describeFetchError(error));
+      }
+      entry.status = response.status;
+      return { status: response.status, body: parseBody(text, response.headers.get("content-type") ?? ""), headers: safeHeaders(response.headers) };
+    }
+  }
+
+  /**
+   * Takes the write's place in the before-state list and decides whether a GET can read what it
+   * replaces: a read-only GET with the same path template, and a call left under the run's limit.
+   * The write itself is already counted, so skipping the read never blocks it.
+   */
+  function planBeforeState(method: string, path: string, write: OperationMatch): { state: BeforeState; get: OperationMatch; entry: CallLogEntry } | null {
+    const state: BeforeState = { method, path, operationId: write.operationId, status: null, before: null };
+    beforeStates.push(state);
+    const get = matchOperation("GET", path);
+    if (!get || get.template !== write.template) {
+      state.before = "no before-state: no GET for this path";
+      return null;
+    }
+    if (!get.readOnly) {
+      state.before = `no before-state: the GET for this path (${get.operationId}) is not read-only`;
+      return null;
+    }
+    if (started >= maxCalls) {
+      state.before = `no before-state: skipped, this run reached its limit of ${maxCalls} calls`;
+      return null;
+    }
+    started++;
+    const entry: CallLogEntry = { method: "GET", path, operationId: get.operationId, status: null, attempts: 0, durationMs: 0, beforeState: true };
+    calls.push(entry);
+    return { state, get, entry };
+  }
+
+  /** The GET before a write: same path, no query, same token. It writes its own audit line; a failure is recorded, never thrown. */
+  async function readBeforeState(plan: { state: BeforeState; get: OperationMatch; entry: CallLogEntry }, path: string, r: Region): Promise<void> {
+    const { state, get, entry } = plan;
+    const line: Line = { method: "GET", path: auditPath(path, get.template, words), sent: true, beforeState: true };
+    const t0 = performance.now();
+    try {
+      const response = await exchange(buildUrl(r.apiHost, path, undefined), "GET", undefined, true, entry);
+      state.status = line.status = response.status;
+      state.before = response.status >= 400 ? `no before-state: the GET answered ${response.status}` : keepBefore(response.body);
+    } catch (error) {
+      const message = redact(error instanceof GenesysRequestError ? error.message : "request failed", [session.gat]);
+      entry.error = message;
+      state.before = `no before-state: ${message}`;
+    } finally {
+      entry.durationMs = Math.round(performance.now() - t0);
+      writeAudit("request", line, entry.durationMs);
+    }
+  }
+
+  /** The body, while the run's before-state stays under its byte budget; past it, only the size. */
+  function keepBefore(body: unknown): unknown {
+    const size = new TextEncoder().encode(JSON.stringify(body) ?? "null").byteLength;
+    if (beforeBytes + size > beforeBudget) return `too large: ${size} bytes`;
+    beforeBytes += size;
+    return body;
   }
 
   /** A URL a Genesys response gave earlier in this run, on a Genesys host of the region or S3. note gets the host before any check. */
@@ -874,6 +960,7 @@ export function createGenesysRequester(opts: {
 
   return {
     calls,
+    beforeStates,
     request: (input: unknown) => safely(() => audited(isUpload(input) ? "upload" : "request", (line) => send(input, line))),
     fetchSigned: (input: unknown) => safely(() => audited("fetchSigned", (line) => sendSigned(input, line))),
     transfer: (input: unknown) => safely(() => audited("transfer", (line) => sendTransfer(input, line))),

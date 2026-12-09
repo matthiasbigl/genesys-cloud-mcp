@@ -20,6 +20,8 @@ const INSTRUCTIONS =
   "(GET /api/v2/flows/export/jobs/{id} gives downloadUrl), then in the target org with execute_write call genesys.transfer({ from: handle, to: presignedUrl, headers }) " +
   "(POST /api/v2/flows/jobs gives presignedUrl and headers; for data tables downloadURI, uploadURI and uploadHeaders). The file streams server-side and never reaches you. " +
   "A run makes up to 100 calls in 55 s and returns at most 100 KB: cut large data, such as an Architect flow configuration, down in code. " +
+  "execute_write's result has a beforeState section: what each PUT, PATCH and DELETE replaced, read just before it. To roll back, GET the object for its current version and PUT the before state back with it; " +
+  "a DELETE cannot be truly undone, since a recreated object gets a new id. " +
   "Writes to roles, grants, OAuth clients, org trusts, credentials, passwords, identity providers and org security settings are always refused.";
 
 const mcp = createMcpHandler(registerTools, {

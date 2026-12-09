@@ -341,8 +341,9 @@ describe("audit log", () => {
   it("writes one line per call with who, where and what, never a body, query or header", async () => {
     const { requester, audit, lines } = setup();
     await requester.request({ method: "PATCH", path: "/api/v2/users/abc", query: { secretQuery: "q-value" }, body: { title: "body-value" } });
-    expect(lines).toHaveLength(1);
-    expect(audit()[0]).toEqual({
+    expect(lines).toHaveLength(2);
+    expect(audit()[0]).toMatchObject({ method: "GET", path: "/api/v2/users/:id", beforeState: true });
+    expect(audit()[1]).toEqual({
       time: expect.any(String),
       tool: "execute_write",
       userId: "user-1",
@@ -354,7 +355,7 @@ describe("audit log", () => {
       status: 200,
       durationMs: expect.any(Number),
     });
-    for (const banned of ["q-value", "secretQuery", "body-value", TOKEN, "Bearer", "person@example.com"]) expect(lines[0]).not.toContain(banned);
+    for (const banned of ["q-value", "secretQuery", "body-value", TOKEN, "Bearer", "person@example.com"]) expect(lines.join("\n")).not.toContain(banned);
   });
 
   it("never logs a phone number, email or name placed in a path", async () => {

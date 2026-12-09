@@ -90,6 +90,22 @@ describe("/mcp end to end", () => {
     expect(apiCalls).toContain("DELETE /api/v2/routing/queues/q1");
   });
 
+  it("gives the before-state of a write in its own block, after the result", async () => {
+    const done = await call("execute_write", { code: `await genesys.request({ method: "DELETE", path: "/api/v2/routing/queues/q1" }); return "deleted";` });
+    expect(apiCalls).toEqual(["GET /api/v2/routing/queues/q1", "DELETE /api/v2/routing/queues/q1"]);
+    expect(done.text).toContain("GET /api/v2/routing/queues/q1 → 404 (before-state read); DELETE /api/v2/routing/queues/q1 → 204");
+    expect(done.text).toContain('Result:\n"deleted"');
+    expect(done.text).not.toContain("beforeState");
+    const blocks = done.raw.body.result.content as { type: string; text: string }[];
+    expect(blocks).toHaveLength(2);
+    expect(blocks[1]!.text).toMatch(/^beforeState: .*a recreated object gets a new id\.\n\[/);
+    expect(JSON.parse(blocks[1]!.text.slice(blocks[1]!.text.indexOf("\n") + 1))).toEqual([
+      { method: "DELETE", path: "/api/v2/routing/queues/q1", operationId: "deleteRoutingQueue", status: 404, before: "no before-state: the GET answered 404" },
+    ]);
+    const read = await call("execute", { code: `return 1` });
+    expect(read.raw.body.result.content).toHaveLength(1);
+  });
+
   it("never hands the Genesys token to sandboxed code", async () => {
     const run = await call("execute", {
       code: `return [typeof process, typeof fetch, typeof require, JSON.stringify(Object.keys(globalThis))];`,
