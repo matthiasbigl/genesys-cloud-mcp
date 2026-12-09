@@ -1,0 +1,49 @@
+import { describe, expect, it } from "vitest";
+import { ConfigError, loadConfig } from "@/lib/config";
+
+const base = {
+  PUBLIC_URL: "https://gc.example.com",
+  GENESYS_CLIENT_ID: "fra-id",
+  GENESYS_CLIENT_SECRET: "fra-secret",
+  SEAL_KEY: Buffer.alloc(32, 7).toString("base64url"),
+  ALLOWED_EMAILS: "Me@Example.com",
+  ALLOWED_ORG_IDS: "org-1",
+};
+
+describe("config", () => {
+  it("offers only regions that have a Genesys client, Frankfurt by default", () => {
+    const cfg = loadConfig(base);
+    expect(cfg.defaultRegion.id).toBe("mypurecloud.de");
+    expect(cfg.regions.map((r) => r.id)).toEqual(["mypurecloud.de"]);
+    expect(cfg.genesysClients.get("mypurecloud.de")).toEqual({ id: "fra-id", secret: "fra-secret" });
+  });
+
+  it("adds a region when its client is set", () => {
+    const cfg = loadConfig({ ...base, GENESYS_CLIENT_ID__MYPURECLOUD_COM: "us-id", GENESYS_CLIENT_SECRET__MYPURECLOUD_COM: "us-secret" });
+    expect(cfg.regions.map((r) => r.id).sort()).toEqual(["mypurecloud.com", "mypurecloud.de"]);
+    expect(cfg.genesysClients.get("mypurecloud.com")?.id).toBe("us-id");
+  });
+
+  it.each([
+    ["a client id without its secret", { GENESYS_CLIENT_ID__MYPURECLOUD_COM: "us-id" }],
+    ["an allowed region without a client", { ALLOWED_REGIONS: "mypurecloud.de,mypurecloud.com" }],
+    ["an unknown region", { ALLOWED_REGIONS: "example.org" }],
+    ["no org allowlist", { ALLOWED_ORG_IDS: "" }],
+    ["no email allowlist", { ALLOWED_EMAILS: " " }],
+    ["a short seal key", { SEAL_KEY: "c2hvcnQ" }],
+    ["plain http in production", { PUBLIC_URL: "http://gc.example.com" }],
+  ])("refuses to start with %s", (_why, override) => {
+    expect(() => loadConfig({ ...base, ...override })).toThrow(ConfigError);
+  });
+
+  it("takes the Vercel production domain when PUBLIC_URL is not set", () => {
+    const { PUBLIC_URL: _unused, ...rest } = base;
+    expect(loadConfig({ ...rest, VERCEL_PROJECT_PRODUCTION_URL: "gc-mcp.vercel.app" }).publicUrl).toBe("https://gc-mcp.vercel.app");
+    expect(loadConfig({ ...base, VERCEL_PROJECT_PRODUCTION_URL: "gc-mcp.vercel.app" }).publicUrl).toBe("https://gc.example.com");
+    expect(() => loadConfig(rest)).toThrow(/PUBLIC_URL/);
+  });
+
+  it("reads ALLOWED_ORG_IDS=* as any org", () => {
+    expect(loadConfig({ ...base, ALLOWED_ORG_IDS: "*" }).allowedOrgIds).toBeNull();
+  });
+});

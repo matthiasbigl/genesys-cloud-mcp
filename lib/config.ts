@@ -1,0 +1,142 @@
+import { REGIONS, findRegion, type Region } from "./regions";
+
+export type Config = {
+  publicUrl: string;
+  /** The Genesys OAuth client per region id. A client is regional, so a region without one cannot be offered. */
+  genesysClients: ReadonlyMap<string, GenesysClient>;
+  sealKeys: Uint8Array[];
+  allowedEmails: ReadonlySet<string>;
+  allowedOrgIds: ReadonlySet<string> | null;
+  regions: readonly Region[];
+  defaultRegion: Region;
+  allowedRedirectUris: readonly string[];
+  writesEnabled: boolean;
+  /** Lifetime of a sealed secret reference (SECRET_TTL_SECONDS). */
+  secretTtlSeconds: number;
+};
+
+const SECRET_TTL_DEFAULT = 24 * 3600;
+const SECRET_TTL_MAX = 30 * 24 * 3600;
+
+function secretTtl(raw: string | undefined): number {
+  const ttl = raw?.trim() ? Number(raw.trim()) : SECRET_TTL_DEFAULT;
+  if (!Number.isInteger(ttl) || ttl < 60 || ttl > SECRET_TTL_MAX) {
+    throw new ConfigError(`SECRET_TTL_SECONDS must be a whole number of seconds from 60 to ${SECRET_TTL_MAX}`);
+  }
+  return ttl;
+}
+
+export class ConfigError extends Error {}
+
+export type GenesysClient = { id: string; secret: string };
+
+/** GENESYS_CLIENT_ID__MYPURECLOUD_COM names the client of region mypurecloud.com. */
+export function regionEnvSuffix(regionId: string): string {
+  return regionId.toUpperCase().replace(/[^A-Z0-9]/g, "_");
+}
+
+const DEFAULT_REDIRECTS = [
+  "https://claude.ai/api/mcp/auth_callback",
+  "https://claude.com/api/mcp/auth_callback",
+  "http://localhost:",
+  "http://127.0.0.1:",
+  "cursor://anysphere.cursor-mcp/oauth/callback",
+  "cursor://anysphere.cursor-retrieval/oauth/",
+];
+
+function list(value: string | undefined): string[] {
+  return (value ?? "").split(/[,\s]+/).map((v) => v.trim()).filter(Boolean);
+}
+
+function decodeKey(name: string, value: string): Uint8Array {
+  const bytes = Buffer.from(value, "base64url");
+  if (bytes.length < 32) throw new ConfigError(`${name} must be at least 32 random bytes, base64url encoded`);
+  return new Uint8Array(bytes);
+}
+
+export function loadConfig(env: Record<string, string | undefined> = process.env): Config {
+  const required = (name: string): string => {
+    const v = env[name]?.trim();
+    if (!v) throw new ConfigError(`${name} is not set`);
+    return v;
+  };
+
+  // On Vercel the production domain is known without being set by hand.
+  const vercelHost = env.VERCEL_PROJECT_PRODUCTION_URL?.trim();
+  const publicUrlRaw = env.PUBLIC_URL?.trim() || (vercelHost ? `https://${vercelHost}` : "");
+  if (!publicUrlRaw) throw new ConfigError("PUBLIC_URL is not set");
+  let publicUrl: URL;
+  try {
+    publicUrl = new URL(publicUrlRaw);
+  } catch {
+    throw new ConfigError("PUBLIC_URL is not a URL");
+  }
+  const isLocal = publicUrl.hostname === "localhost" || publicUrl.hostname === "127.0.0.1";
+  if (publicUrl.protocol !== "https:" && !isLocal) throw new ConfigError("PUBLIC_URL must use https");
+
+  const allowedEmails = new Set(list(env.ALLOWED_EMAILS).map((e) => e.toLowerCase()));
+  if (allowedEmails.size === 0) throw new ConfigError("ALLOWED_EMAILS is empty: nobody could sign in");
+
+  const orgIds = list(env.ALLOWED_ORG_IDS);
+  if (orgIds.length === 0) {
+    throw new ConfigError(
+      "ALLOWED_ORG_IDS is empty. List the Genesys org ids you work in: an admin of any other org could create a user with your email.",
+    );
+  }
+  const defaultRegion = findRegion(env.DEFAULT_REGION?.trim() || "mypurecloud.de");
+  if (!defaultRegion) throw new ConfigError("DEFAULT_REGION is not a known Genesys Cloud region");
+
+  const genesysClients = new Map<string, GenesysClient>();
+  genesysClients.set(defaultRegion.id, { id: required("GENESYS_CLIENT_ID"), secret: required("GENESYS_CLIENT_SECRET") });
+  for (const region of REGIONS) {
+    if (region === defaultRegion) continue;
+    const suffix = regionEnvSuffix(region.id);
+    const id = env[`GENESYS_CLIENT_ID__${suffix}`]?.trim();
+    const secret = env[`GENESYS_CLIENT_SECRET__${suffix}`]?.trim();
+    if (!id && !secret) continue;
+    if (!id || !secret) throw new ConfigError(`Set both GENESYS_CLIENT_ID__${suffix} and GENESYS_CLIENT_SECRET__${suffix}`);
+    genesysClients.set(region.id, { id, secret });
+  }
+
+  const regionIds = list(env.ALLOWED_REGIONS);
+  for (const id of regionIds) {
+    if (!findRegion(id)) throw new ConfigError(`Unknown region ${id}`);
+    if (!genesysClients.has(id)) throw new ConfigError(`ALLOWED_REGIONS has ${id}, but no Genesys client is set for it (GENESYS_CLIENT_ID__${regionEnvSuffix(id)})`);
+  }
+  const regions = REGIONS.filter((r) => genesysClients.has(r.id) && (regionIds.length === 0 || regionIds.includes(r.id)));
+  if (!regions.includes(defaultRegion)) throw new ConfigError("DEFAULT_REGION must be one of ALLOWED_REGIONS");
+
+  const sealKeys = [decodeKey("SEAL_KEY", required("SEAL_KEY"))];
+  if (env.SEAL_KEY_PREVIOUS?.trim()) sealKeys.push(decodeKey("SEAL_KEY_PREVIOUS", env.SEAL_KEY_PREVIOUS.trim()));
+
+  const redirects = list(env.ALLOWED_REDIRECT_URIS);
+
+  return {
+    publicUrl: publicUrl.origin,
+    genesysClients,
+    sealKeys,
+    allowedEmails,
+    allowedOrgIds: orgIds.includes("*") ? null : new Set(orgIds),
+    regions,
+    defaultRegion,
+    allowedRedirectUris: redirects.length ? redirects : DEFAULT_REDIRECTS,
+    writesEnabled: (env.ENABLE_WRITES ?? "true").trim().toLowerCase() !== "false",
+    secretTtlSeconds: secretTtl(env.SECRET_TTL_SECONDS),
+  };
+}
+
+let cached: Config | undefined;
+
+export function config(): Config {
+  cached ??= loadConfig();
+  return cached;
+}
+
+export function resetConfigCache(): void {
+  cached = undefined;
+}
+
+export function isAllowedIdentity(cfg: Config, email: string, orgId: string): boolean {
+  if (!cfg.allowedEmails.has(email.trim().toLowerCase())) return false;
+  return cfg.allowedOrgIds === null || cfg.allowedOrgIds.has(orgId);
+}

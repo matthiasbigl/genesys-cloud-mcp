@@ -1,0 +1,12 @@
+{
+  "source": "https://api.mypurecloud.de/api/v2/docs/swagger (local copy)",
+  "specVersion": "v2",
+  "counts": {
+    "operations": 3369,
+    "readOnly": 1724,
+    "deprecated": 121,
+    "schemas": 5287,
+    "skipped": 0
+  },
+  "skipped": []
+}
