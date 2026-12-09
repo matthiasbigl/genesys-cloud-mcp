@@ -10,7 +10,7 @@ async function derive(master: Uint8Array, purpose: Purpose): Promise<Uint8Array>
   let key = perKey.get(purpose);
   if (!key) {
     key = (async () => {
-      const base = await crypto.subtle.importKey("raw", master, "HKDF", false, ["deriveBits"]);
+      const base = await crypto.subtle.importKey("raw", new Uint8Array(master), "HKDF", false, ["deriveBits"]);
       const bits = await crypto.subtle.deriveBits(
         { name: "HKDF", hash: "SHA-256", salt: new TextEncoder().encode("genesys-cloud-mcp/seal/v1"), info: new TextEncoder().encode(purpose) },
         base,
