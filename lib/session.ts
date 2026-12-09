@@ -8,4 +8,5 @@ export type Identity = {
 };
 
 export type AccessClaims = Identity & { gat: string };
-export type RefreshClaims = Identity & { grt: string };
+/** sat: when the person signed in (Unix seconds). Refreshing never moves it, so a session ends SESSION_MAX_SECONDS after sign-in. */
+export type RefreshClaims = Identity & { grt: string; sat: number };

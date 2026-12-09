@@ -100,7 +100,7 @@ Functions run in Frankfurt (`fra1`, set in `vercel.json`), next to the Genesys E
 
 ## Security
 
-- **Who can get in:** sign-in is your Genesys login. Email and org allowlists are checked at sign-in, on refresh and on every request, so removing someone takes effect at once.
+- **Who can get in:** sign-in is your Genesys login. Email and org allowlists are checked at sign-in, on refresh and on every request; after you change them, redeploy. Only the production address answers: older deployment and preview URLs are refused.
 - **Access:** the agent works with your permissions in one org per connection. `execute` can only read; changes go through `execute_write`, which is marked destructive.
 - **The sandbox:** code runs in a fresh QuickJS WASM sandbox per call. It has no network, no file system and no token. Its only door is `genesys.request()`, which checks the path, adds the token and enforces limits (30 s, 64 MB, 50 calls).
 - **No stored state:** clients, codes and tokens are AES-256-GCM sealed into what the client holds. There is no database to leak.

@@ -137,6 +137,8 @@ export function resetConfigCache(): void {
 }
 
 export function isAllowedIdentity(cfg: Config, email: string, orgId: string): boolean {
-  if (!cfg.allowedEmails.has(email.trim().toLowerCase())) return false;
+  // ASCII only: Unicode lowercasing folds look-alikes (the Kelvin sign becomes "k").
+  if (!/^[\x21-\x7e]+$/.test(email.trim())) return false;
+  if (!cfg.allowedEmails.has(email.trim().replace(/[A-Z]/g, (c) => c.toLowerCase()))) return false;
   return cfg.allowedOrgIds === null || cfg.allowedOrgIds.has(orgId);
 }

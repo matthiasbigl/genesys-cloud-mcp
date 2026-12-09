@@ -310,7 +310,8 @@ export function createGenesysRequester(opts: {
           } catch (error) {
             fail(describeFetchError(error));
           }
-          if (RETRYABLE_STATUS.has(response.status) && entry.attempts <= REQUEST_LIMITS.maxRetries) {
+          const retryable = match.readOnly ? RETRYABLE_STATUS.has(response.status) : response.status === 429;
+          if (retryable && entry.attempts <= REQUEST_LIMITS.maxRetries) {
             await response.body?.cancel().catch(() => {});
             await sleep(retryDelayMs(response.headers.get("retry-after")), opts.signal);
             continue;

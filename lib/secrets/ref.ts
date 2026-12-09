@@ -3,6 +3,7 @@ import { seal, unseal } from "@/lib/seal";
 
 export const SECRET_NAME = /^[a-z0-9_-]{1,40}$/;
 export const SECRET_MAX_BYTES = 8192;
+export const SECRET_MIN_LENGTH = 8;
 export const REF_PREFIX = "gcsecret.";
 // unseal refuses tokens over 16384 characters; a value that seals longer than that could never be resolved.
 const REF_MAX_LENGTH = 16384;
@@ -24,6 +25,9 @@ export async function sealSecretRef(scope: SecretScope, name: string, value: str
   assertSecretName(name);
   if (!scope.sub || !scope.orgId) throw new SecretError("No signed-in person to seal a secret for.");
   if (typeof value !== "string" || value.length === 0) throw new SecretError("The secret is empty.");
+  if ([...value].length < SECRET_MIN_LENGTH) {
+    throw new SecretError(`A secret is at least ${SECRET_MIN_LENGTH} characters: a shorter one could be guessed from where it is blanked out.`);
+  }
   if (new TextEncoder().encode(value).length > SECRET_MAX_BYTES) throw new SecretError(`A secret is at most ${SECRET_MAX_BYTES} bytes.`);
   const payload: SealedSecret = { sub: scope.sub, org: scope.orgId, n: name, v: value };
   const token = await seal(cfg.sealKeys, "secret", payload, cfg.secretTtlSeconds);

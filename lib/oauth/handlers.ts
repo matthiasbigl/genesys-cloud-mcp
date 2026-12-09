@@ -29,7 +29,8 @@ import { identityStillAllowed, pickIdentity, readRefreshToken } from "./verify";
 const STATE_TTL_SECONDS = 600;
 const CODE_TTL_SECONDS = 60;
 const ACCESS_TTL_MAX_SECONDS = 3600;
-const REFRESH_TTL_SECONDS = 30 * 24 * 3600;
+/** A sign-in lasts at most this long, however often it is refreshed. */
+const SESSION_MAX_SECONDS = 30 * 24 * 3600;
 const MAX_CLIENT_STATE = 1024;
 
 /** The authorize request as it travels through consent and the Genesys login. */
@@ -264,8 +265,10 @@ function tokenError(error: string, description: string, status = 400): Response 
   return oauthError(error, description, status, CORS);
 }
 
-async function issueTokens(cfg: Config, identity: Identity, gat: string, gatExp: number, grt: string | null): Promise<Response> {
-  const expiresIn = Math.min(ACCESS_TTL_MAX_SECONDS, gatExp - Math.floor(Date.now() / 1000) - 60);
+async function issueTokens(cfg: Config, identity: Identity, gat: string, gatExp: number, grt: string | null, sat: number): Promise<Response> {
+  const now = Math.floor(Date.now() / 1000);
+  const sessionLeft = sat + SESSION_MAX_SECONDS - now;
+  const expiresIn = Math.min(ACCESS_TTL_MAX_SECONDS, gatExp - now - 60, sessionLeft);
   if (expiresIn < 60) return tokenError("invalid_grant", "The sign-in has expired. Sign in again.");
   const access: AccessClaims = { ...identity, gat };
   const body: Record<string, unknown> = {
@@ -273,9 +276,9 @@ async function issueTokens(cfg: Config, identity: Identity, gat: string, gatExp:
     token_type: "Bearer",
     expires_in: expiresIn,
   };
-  if (grt) {
-    const refresh: RefreshClaims = { ...identity, grt };
-    body.refresh_token = await seal(cfg.sealKeys, "refresh", refresh, REFRESH_TTL_SECONDS);
+  if (grt && sessionLeft > ACCESS_TTL_MAX_SECONDS) {
+    const refresh: RefreshClaims = { ...identity, grt, sat };
+    body.refresh_token = await seal(cfg.sealKeys, "refresh", refresh, sessionLeft);
   }
   return json(body, 200, CORS);
 }
@@ -308,7 +311,7 @@ async function authorizationCodeGrant(cfg: Config, form: URLSearchParams): Promi
   if (!identityStillAllowed(cfg, identity)) return tokenError("invalid_grant", "The authorization code is not valid.");
   if (!consumeOnce(`code:${sha256(p.code)}`, exp)) return tokenError("invalid_grant", "The authorization code is not valid.");
 
-  return issueTokens(cfg, identity, gat, gatExp, grt);
+  return issueTokens(cfg, identity, gat, gatExp, grt, Math.floor(Date.now() / 1000));
 }
 
 async function refreshTokenGrant(cfg: Config, form: URLSearchParams): Promise<Response> {
@@ -331,9 +334,9 @@ async function refreshTokenGrant(cfg: Config, form: URLSearchParams): Promise<Re
     await revokeToken(region, tokens.accessToken);
     return tokenError("invalid_grant", "The refresh token is not valid.");
   }
-  const { grt: _old, ...rest } = claims;
+  const { grt: _old, sat, ...rest } = claims;
   const identity: Identity = { ...rest, email: who.email, orgName: who.orgName || claims.orgName };
-  return issueTokens(cfg, identity, tokens.accessToken, tokens.expiresAt, tokens.refreshToken ?? null);
+  return issueTokens(cfg, identity, tokens.accessToken, tokens.expiresAt, tokens.refreshToken ?? null, sat);
 }
 
 export function handleToken(request: Request): Promise<Response> {

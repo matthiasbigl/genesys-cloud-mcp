@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { ConfigError, loadConfig } from "@/lib/config";
+import { ConfigError, isAllowedIdentity, loadConfig } from "@/lib/config";
 
 const base = {
   PUBLIC_URL: "https://gc.example.com",
@@ -41,6 +41,12 @@ describe("config", () => {
     expect(loadConfig({ ...rest, VERCEL_PROJECT_PRODUCTION_URL: "gc-mcp.vercel.app" }).publicUrl).toBe("https://gc-mcp.vercel.app");
     expect(loadConfig({ ...base, VERCEL_PROJECT_PRODUCTION_URL: "gc-mcp.vercel.app" }).publicUrl).toBe("https://gc.example.com");
     expect(() => loadConfig(rest)).toThrow(/PUBLIC_URL/);
+  });
+
+  it("matches emails case-insensitively in ASCII only", () => {
+    const cfg = loadConfig({ ...base, ALLOWED_EMAILS: "kim@example.com" });
+    expect(isAllowedIdentity(cfg, "KIM@Example.com", "org-1")).toBe(true);
+    expect(isAllowedIdentity(cfg, "\u212Aim@example.com", "org-1")).toBe(false);
   });
 
   it("reads ALLOWED_ORG_IDS=* as any org", () => {

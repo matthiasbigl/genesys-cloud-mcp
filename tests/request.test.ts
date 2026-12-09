@@ -206,6 +206,12 @@ describe("createGenesysRequester", () => {
     }
   });
 
+  it("never retries a write after a 503, which may already have been applied", async () => {
+    const { requester, fetchImpl } = setup({ mode: "write", respond: () => json({}, { status: 503 }) });
+    expect((await requester.request({ method: "DELETE", path: "/api/v2/users/a" })).status).toBe(503);
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+  });
+
   it("gives up after two retries and returns the 429", async () => {
     vi.useFakeTimers();
     try {
