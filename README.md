@@ -5,7 +5,7 @@
 
 **Your agent, working in Genesys Cloud as you.** A self-hosted MCP server: you sign in with your own Genesys login, pick the org, and the agent can do there what you can do, nothing more. Nothing is installed in customer orgs. It is free to run on Vercel and keeps no state.
 
-[![Deploy with Vercel](https://vercel.com/button)](https://vercel.com/new/clone?repository-url=https%3A%2F%2Fgithub.com%2Fmatthiasbigl%2Fgenesys-cloud-mcp&env=GENESYS_CLIENT_ID,GENESYS_CLIENT_SECRET,SEAL_KEY,ALLOWED_EMAILS,ALLOWED_ORG_IDS&envDescription=The%20Genesys%20OAuth%20client%2C%20a%20random%20sealing%20key%20and%20who%20may%20sign%20in&envLink=https%3A%2F%2Fgithub.com%2Fmatthiasbigl%2Fgenesys-cloud-mcp%23setup&project-name=genesys-cloud-mcp)
+[![Deploy with Vercel](https://vercel.com/button)](https://vercel.com/new/clone?repository-url=https%3A%2F%2Fgithub.com%2Fmatthiasbigl%2Fgenesys-cloud-mcp&env=GENESYS_CLIENT_ID,GENESYS_CLIENT_SECRET,ALLOWED_EMAILS&envDescription=The%20Genesys%20OAuth%20client%20and%20who%20may%20sign%20in&envLink=https%3A%2F%2Fgithub.com%2Fmatthiasbigl%2Fgenesys-cloud-mcp%23setup&project-name=genesys-cloud-mcp)
 
 <p>
   <img src="docs/screenshots/home.png" width="32%" alt="Landing page with the connector URL">
@@ -46,53 +46,43 @@ Every result starts with the org it ran in, so you always see which customer it 
 
 ## Setup
 
-About 15 minutes. You need admin rights in one Genesys Cloud org per region you work in.
+About 10 minutes. You need admin rights in one Genesys Cloud org in the region you work in, and a free Vercel account.
 
-### 1. Pick the address
+```bash
+git clone https://github.com/matthiasbigl/genesys-cloud-mcp && cd genesys-cloud-mcp
+npm install
+npm run setup
+```
 
-Choose the Vercel project name now; your server will be `https://<project>.vercel.app`. A custom domain works too: set it as `PUBLIC_URL`.
+`npm run setup` walks you through it:
 
-### 2. Create the Genesys OAuth client
+1. Signs you in to Vercel and links or creates the project (its name becomes `https://<name>.vercel.app`).
+2. Asks for the region (Frankfurt by default) and shows the **redirect URI** to enter in Genesys.
+3. You create the client in Genesys under **Admin → Integrations → OAuth → Add Client**, with grant type **Code Authorization**, that redirect URI, and the scopes the agent may use. Then paste its **Client ID** and **Client Secret** (hidden as you type).
+4. Asks for your Genesys login email and, if you know it, the org id.
+5. Stores the settings in Vercel and deploys. Then it prints the connector URL.
+6. If you left the org id empty, connect once from Claude: the sign-in page shows **Not allowed** with your org id. Paste the id into the still-running setup and it redeploys.
 
-In any org you administer in the region (Frankfurt by default): **Admin → Integrations → OAuth → Add Client**.
+Run `npm run setup` again any time to change a setting or add an org.
 
-| Field | Value |
-|---|---|
-| App Name | `Genesys Cloud MCP` |
-| Grant Types | **Code Authorization** |
-| Authorized redirect URIs | `https://<project>.vercel.app/oauth/callback` |
-| Scope | The scopes the agent may use. It never gets more than your own permissions in an org |
+In Claude, add the connector under **Settings → Connectors → Add custom connector** with the printed URL, `https://<name>.vercel.app/mcp`. For a second org, add the connector again and sign in there.
 
-Save and copy the **Client ID** and **Client Secret**. One client serves every org in its region: you pick the org at sign-in. A customer org may need to approve the app once under **Admin → Integrations → OAuth → Authorized Applications**.
+**Without a terminal:** click **Deploy with Vercel** above and fill in `GENESYS_CLIENT_ID`, `GENESYS_CLIENT_SECRET` and `ALLOWED_EMAILS`. Then open the site: its checklist shows what is still missing, along with the redirect URI for Genesys.
 
-### 3. Deploy
-
-Click **Deploy with Vercel** above, name the project as in step 1, and fill in:
-
-| Variable | Value |
-|---|---|
-| `GENESYS_CLIENT_ID` | Client ID from step 2 |
-| `GENESYS_CLIENT_SECRET` | Client Secret from step 2 |
-| `SEAL_KEY` | Output of `node -e "console.log(require('crypto').randomBytes(32).toString('base64url'))"` |
-| `ALLOWED_EMAILS` | Your Genesys login email(s), comma separated |
-| `ALLOWED_ORG_IDS` | The org ids you work in, comma separated, or `*` for any. A sign-in from an unlisted org shows its id |
-
-Open `https://<project>.vercel.app`. It says **Ready**, or names the setting that is missing and shows the redirect URI to enter in Genesys.
-
-### 4. Connect Claude
-
-**Settings → Connectors → Add custom connector**, URL `https://<project>.vercel.app/mcp`. Pick the region, sign in to Genesys, pick the org. For a second org, add the connector again and sign in there.
+One client serves every org in its region: you pick the org at sign-in. A customer org may need to approve the app once under **Admin → Integrations → OAuth → Authorized Applications**.
 
 ### Optional settings
 
 | Variable | Default | Effect |
 |---|---|---|
+| `ALLOWED_ORG_IDS` | none yet | The org ids you work in, comma separated, or `*` for any. Until one is set, sign-in shows your org id instead of letting you in |
 | `PUBLIC_URL` | the Vercel production domain | The server's address, e.g. for a custom domain |
 | `DEFAULT_REGION` | `mypurecloud.de` | The region the `GENESYS_CLIENT_*` client belongs to |
 | `GENESYS_CLIENT_ID__<REGION>`, `GENESYS_CLIENT_SECRET__<REGION>` | none | A client for another region, e.g. `__MYPURECLOUD_COM`, `__MYPURECLOUD_IE`, `__USW2_PURE_CLOUD`. Each adds that region to the sign-in page |
 | `ALLOWED_REGIONS` | all with a client | Limits the sign-in page to these region ids |
 | `ENABLE_WRITES` | `true` | `false` removes `execute_write` |
 | `SECRET_TTL_SECONDS` | `86400` | How long a secret reference works (60 to 2,592,000) |
+| `SEAL_KEY` | derived from the client secret | Your own sealing key (32+ random bytes, base64url). Set one to rotate it apart from the client secret |
 | `SEAL_KEY_PREVIOUS` | none | The old key while you rotate `SEAL_KEY` |
 | `ALLOWED_REDIRECT_URIS` | Claude, Cursor, localhost | Prefixes of MCP client callback URLs |
 

@@ -54,9 +54,13 @@ ol.steps li::before{content:counter(s);position:absolute;left:0;top:-1px;width:2
 .facts{display:grid;grid-template-columns:repeat(3,1fr);gap:10px}
 .fact{border:1px solid var(--line);border-radius:10px;padding:10px 12px}.fact b{display:block;font-size:17px}.fact span{color:var(--muted);font-size:13px}
 .status{display:inline-flex;align-items:center;gap:8px;font-size:13px;font-weight:600;padding:4px 10px;border-radius:999px;background:var(--ok)}
-.status.bad{background:var(--err)}.status::before{content:"";width:8px;height:8px;border-radius:50%;background:#2da44e}.status.bad::before{background:#cf222e}
+.status.bad{background:var(--err)}.status.warn{background:var(--warn)}.status.warn::before{background:#bf8700}
+ul.checks{list-style:none;padding:0;margin:0 0 16px;border:1px solid var(--line);border-radius:10px}
+ul.checks li{display:grid;grid-template-columns:22px 150px 1fr;gap:10px;align-items:baseline;padding:10px 14px;border-top:1px solid var(--line);font-size:14px}
+ul.checks li:first-child{border-top:0}ul.checks li::before{content:"✓";font-weight:700;color:#2da44e}
+ul.checks li.todo::before{content:"○";color:var(--muted)}ul.checks li span{color:var(--muted);overflow-wrap:anywhere}.status::before{content:"";width:8px;height:8px;border-radius:50%;background:#2da44e}.status.bad::before{background:#cf222e}
 footer{margin-top:18px;text-align:center;color:var(--muted);font-size:13px}
-@media (max-width:520px){main{padding:22px}.facts{grid-template-columns:1fr 1fr}.actions{flex-direction:column-reverse}}
+@media (max-width:520px){ul.checks li{grid-template-columns:22px 1fr}ul.checks li span{grid-column:2}main{padding:22px}.facts{grid-template-columns:1fr 1fr}.actions{flex-direction:column-reverse}}
 `;
 
 export type PageOptions = {
