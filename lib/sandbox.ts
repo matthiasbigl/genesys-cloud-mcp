@@ -102,6 +102,12 @@ const PRELUDE = String.raw`(function (hostCall, hostLog, maxResultChars, maxLogC
     input.url = url;
     return bridge("fetchSigned", "fetchSigned", input);
   };
+  const transfer = function transfer(options) {
+    return bridge("transfer", "transfer", options === undefined ? {} : options);
+  };
+  const handle = function handle(url) {
+    return bridge("handle", "handle", { url: url });
+  };
   const sleep = function sleep(ms) {
     return bridge("sleep", "sleep", ms);
   };
@@ -167,7 +173,7 @@ const PRELUDE = String.raw`(function (hostCall, hostLog, maxResultChars, maxLogC
     }
   };
   const lock = (name, value) => define(globalThis, name, { value: freeze(value), writable: false, configurable: false, enumerable: false });
-  lock("genesys", { request, fetchSigned, paginate, sleep });
+  lock("genesys", { request, fetchSigned, transfer, handle, paginate, sleep });
   lock("console", { log: logger("log"), info: logger("info"), warn: logger("warn"), error: logger("error"), debug: logger("debug") });
 
   return function serialize(value) {
@@ -264,6 +270,9 @@ export async function runInSandbox(opts: {
   request: (input: unknown) => Promise<unknown>;
   /** genesys.fetchSigned; without it the guest's calls fail. */
   fetchSigned?: (input: unknown) => Promise<unknown>;
+  /** genesys.transfer and genesys.handle; without them the guest's calls fail. */
+  transfer?: (input: unknown) => Promise<unknown>;
+  handle?: (input: unknown) => Promise<unknown>;
   timeoutMs?: number;
   memoryBytes?: number;
 }): Promise<SandboxResult> {
@@ -309,6 +318,8 @@ export async function runInSandbox(opts: {
   const ops: Record<string, (input: unknown) => Promise<unknown>> = {
     request: opts.request,
     fetchSigned: opts.fetchSigned ?? (async () => Promise.reject(new Error("fetchSigned is not available here"))),
+    transfer: opts.transfer ?? (async () => Promise.reject(new Error("transfer is not available here"))),
+    handle: opts.handle ?? (async () => Promise.reject(new Error("handle is not available here"))),
     sleep: async (ms: unknown) => {
       if (typeof ms !== "number" || !Number.isFinite(ms) || ms < 0) throw new TypeError("genesys.sleep: pass a number of milliseconds");
       if (ms > SANDBOX_LIMITS.maxSleepMs) throw new RangeError(`genesys.sleep: at most ${SANDBOX_LIMITS.maxSleepMs} ms per call`);

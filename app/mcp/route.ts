@@ -16,6 +16,9 @@ const INSTRUCTIONS =
   "Each result starts with the org it ran in. Call whoami if unsure which org you are acting in. " +
   "In code, genesys.paginate({ path, query, maxItems }) collects every page of a list, genesys.sleep(ms) (up to 5000 ms) waits while polling an async job, " +
   "and genesys.fetchSigned(url) downloads from a presigned URL an API response gave in the same run (uploads to one need execute_write). " +
+  "To copy a file between orgs (an Architect flow from DEV to PROD), use two runs, since a run acts in one org: in the source org return genesys.handle(downloadUrl) " +
+  "(GET /api/v2/flows/export/jobs/{id} gives downloadUrl), then in the target org with execute_write call genesys.transfer({ from: handle, to: presignedUrl, headers }) " +
+  "(POST /api/v2/flows/jobs gives presignedUrl and headers; for data tables downloadURI, uploadURI and uploadHeaders). The file streams server-side and never reaches you. " +
   "A run makes up to 100 calls in 55 s and returns at most 100 KB: cut large data, such as an Architect flow configuration, down in code. " +
   "Writes to roles, grants, OAuth clients, org trusts, credentials, passwords, identity providers and org security settings are always refused.";
 

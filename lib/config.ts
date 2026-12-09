@@ -18,6 +18,8 @@ export type Config = {
   secretTtlSeconds: number;
   /** Write prefixes refused on top of the built-in denylist (WRITE_DENY_EXTRA). */
   writeDenyExtra: readonly string[];
+  /** The most bytes genesys.transfer moves in one call (TRANSFER_MAX_MB). */
+  transferMaxBytes: number;
 };
 
 const SECRET_TTL_DEFAULT = 24 * 3600;
@@ -32,6 +34,17 @@ function secretTtl(raw: string | undefined): number {
 }
 
 export class ConfigError extends Error {}
+
+const TRANSFER_MAX_MB_DEFAULT = 50;
+const TRANSFER_MAX_MB_LIMIT = 500;
+
+function transferMaxBytes(raw: string | undefined): number {
+  const mb = raw?.trim() ? Number(raw.trim()) : TRANSFER_MAX_MB_DEFAULT;
+  if (!Number.isInteger(mb) || mb < 1 || mb > TRANSFER_MAX_MB_LIMIT) {
+    throw new ConfigError(`TRANSFER_MAX_MB must be a whole number of megabytes from 1 to ${TRANSFER_MAX_MB_LIMIT}`);
+  }
+  return mb * 1024 * 1024;
+}
 
 function denyExtra(raw: string | undefined): string[] {
   const prefixes = list(raw);
@@ -143,6 +156,7 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
     trustedOrgs: !/^(off|false|0|no)$/i.test((env.TRUSTED_ORGS ?? "").trim()),
     secretTtlSeconds: secretTtl(env.SECRET_TTL_SECONDS),
     writeDenyExtra: denyExtra(env.WRITE_DENY_EXTRA),
+    transferMaxBytes: transferMaxBytes(env.TRANSFER_MAX_MB),
   };
 }
 

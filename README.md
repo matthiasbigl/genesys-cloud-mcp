@@ -53,6 +53,8 @@ Every result starts with the org it ran in, so you always see which customer it 
 
 If customer orgs trust yours (Genesys *authorized organizations*), one connection reaches all of them. When you connect, the server signs you in to your home org and then to every org that trusts it, one Genesys redirect each. You log in once. Then say *"let's work in BAWAG"*: the agent passes `org` on each call (`execute`, `execute_write`, `whoami`, the secret tools). Without it, calls go to your home org. In a customer org you act with the roles that org granted your partner org.
 
+A run acts in one org, never two. To copy a file from one org to another, such as an Architect flow from DEV to PROD, the agent uses two runs: in DEV it returns `genesys.handle(downloadUrl)`, a sealed handle to the export; in PROD, with `execute_write`, it calls `genesys.transfer({ from: handle, to: presignedUrl, headers })`. The server streams the file from one URL to the other, so it never reaches the agent ([details](docs/tools.md#moving-a-file-between-orgs)).
+
 If your Genesys browser session is in a customer org when you connect, the server notices (Genesys reports the token's home org) and signs you in to your home org first. The orgs are collected at sign-in, up to 20. When a customer authorizes your org later, reconnect to pick it up. A customer org needs no entry in `ALLOWED_ORG_IDS`: trusting your allowed home org is enough. `TRUSTED_ORGS=off` turns this off.
 
 ## Setup
@@ -94,6 +96,7 @@ One client serves every org in its region: you pick the org at sign-in. A custom
 | `ENABLE_WRITES` | `true` | `false` removes `execute_write` |
 | `WRITE_DENY_EXTRA` | none | More path prefixes no write may touch, on top of the built-in list, comma separated |
 | `TRUSTED_ORGS` | on | `off` signs in to the home org only, without the orgs that trust it |
+| `TRANSFER_MAX_MB` | `50` | The largest file `genesys.transfer` moves, in MB (1 to 500) |
 | `SECRET_TTL_SECONDS` | `86400` | How long a secret reference works (60 to 2,592,000) |
 | `SEAL_KEY` | derived from the client secret | Your own sealing key (32+ random bytes, base64url). Set one to rotate it apart from the client secret |
 | `SEAL_KEY_PREVIOUS` | none | The old key while you rotate `SEAL_KEY` |
@@ -105,9 +108,9 @@ Functions run in Frankfurt (`fra1`, set in `vercel.json`), next to the Genesys E
 
 - **Who can get in:** sign-in is your Genesys login. Email and org allowlists are checked at sign-in, on refresh and on every request; after you change them, redeploy. Only the production address answers: older deployment and preview URLs are refused.
 - **Access:** the agent works with your permissions in one org per connection. `execute` can only read; changes go through `execute_write`, which is marked destructive.
-- **The sandbox:** code runs in a fresh QuickJS WASM sandbox per call. It has no network, no file system and no token. Its only doors are `genesys.request()`, which checks the path, adds the token and enforces limits (55 s, 64 MB, 100 calls), and `genesys.fetchSigned()`, which only follows a presigned URL that Genesys returned in the same run, and never sends a token.
+- **The sandbox:** code runs in a fresh QuickJS WASM sandbox per call. It has no network, no file system and no token. Its only doors are `genesys.request()`, which checks the path, adds the token and enforces limits (55 s, 64 MB, 100 calls), `genesys.fetchSigned()`, which only follows a presigned URL that Genesys returned in the same run, and never sends a token, and `genesys.transfer()` (`execute_write` only), which streams a file from one such URL to another on the server, so the bytes never enter the sandbox.
 - **Never-allowed writes:** changes to roles and grants, OAuth clients, org trusts, integration credentials, passwords, identity providers and org security settings are refused before they reach Genesys, even in `execute_write`. `WRITE_DENY_EXTRA` adds to the list.
-- **Audit log:** every call writes one JSON line to the server log (Vercel's logs): tool, user id, org ids, method, the path with ids as `:id`, status and time. No bodies, query strings, headers, tokens, signed URLs or personal data.
+- **Audit log:** every call writes one JSON line to the server log (Vercel's logs): tool, user id, org ids, method, the path with ids as `:id`, status and time; for a transfer the two hosts and the source org. No bodies, query strings, headers, tokens, signed URLs or personal data.
 - **No stored state:** clients, codes and tokens are AES-256-GCM sealed into what the client holds. There is no database to leak.
 - **Secrets:** you type them on this server's page. The agent only handles a sealed reference, and the value is blanked out of everything it sees.
 

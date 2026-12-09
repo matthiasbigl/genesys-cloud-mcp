@@ -31,8 +31,16 @@ describe("config", () => {
     ["no email allowlist", { ALLOWED_EMAILS: " " }],
     ["a short seal key", { SEAL_KEY: "c2hvcnQ" }],
     ["plain http in production", { PUBLIC_URL: "http://gc.example.com" }],
+    ["a transfer cap of zero", { TRANSFER_MAX_MB: "0" }],
+    ["a transfer cap that is not a whole number", { TRANSFER_MAX_MB: "1.5" }],
+    ["a transfer cap above 500 MB", { TRANSFER_MAX_MB: "501" }],
   ])("refuses to start with %s", (_why, override) => {
     expect(() => loadConfig({ ...base, ...override })).toThrow(ConfigError);
+  });
+
+  it("caps a transfer at 50 MB unless TRANSFER_MAX_MB says otherwise", () => {
+    expect(loadConfig(base).transferMaxBytes).toBe(50 * 1024 * 1024);
+    expect(loadConfig({ ...base, TRANSFER_MAX_MB: "200" }).transferMaxBytes).toBe(200 * 1024 * 1024);
   });
 
   it("takes the Vercel production domain when PUBLIC_URL is not set", () => {

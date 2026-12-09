@@ -55,6 +55,8 @@ export async function executeCode(session: AccessClaims, code: string, mode: "re
     denyExtra: config().writeDenyExtra,
     pathWords: pathWords(),
     audit: audit && { context: audit },
+    handles: audit && { keys: config().sealKeys, userId: audit.userId, homeOrgId: audit.homeOrgId },
+    transferMaxBytes: config().transferMaxBytes,
   });
   const usedSecrets: string[] = [];
 
@@ -71,16 +73,24 @@ export async function executeCode(session: AccessClaims, code: string, mode: "re
     }
   };
 
-  const fetchSigned = async (input: unknown): Promise<unknown> => {
-    try {
-      const response = await requester.fetchSigned(input);
-      return usedSecrets.length ? redactValue(response, usedSecrets) : response;
-    } catch (e) {
-      throw new Error(redactSecrets(e instanceof Error ? e.message : String(e), usedSecrets));
-    }
-  };
+  const guarded =
+    (call: (input: unknown) => Promise<unknown>) =>
+    async (input: unknown): Promise<unknown> => {
+      try {
+        const response = await call(input);
+        return usedSecrets.length ? redactValue(response, usedSecrets) : response;
+      } catch (e) {
+        throw new Error(redactSecrets(e instanceof Error ? e.message : String(e), usedSecrets));
+      }
+    };
 
-  const result = await runInSandbox({ code, request, fetchSigned }).finally(() => abort.abort());
+  const result = await runInSandbox({
+    code,
+    request,
+    fetchSigned: guarded(requester.fetchSigned),
+    transfer: guarded(requester.transfer),
+    handle: guarded(requester.handle),
+  }).finally(() => abort.abort());
   const redact = (s: string) => (usedSecrets.length ? redactSecrets(s, usedSecrets) : s);
   return {
     ok: result.ok,
