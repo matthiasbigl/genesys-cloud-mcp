@@ -14,8 +14,10 @@ const COPY_SCRIPT =
 const COPY_SCRIPT_HASH = createHash("sha256").update(COPY_SCRIPT).digest("base64");
 
 const MARK =
-  '<svg class="mark" viewBox="0 0 24 24" aria-hidden="true"><rect x="1" y="1" width="22" height="22" rx="6"/>' +
-  '<path d="M9 7.5 5.5 12 9 16.5M15 7.5l3.5 4.5-3.5 4.5" fill="none" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+  '<svg class="mark" viewBox="0 0 64 64" aria-hidden="true"><rect width="64" height="64" rx="15" fill="#12161c"/>' +
+  '<g fill="none" stroke-width="5.2" stroke-linecap="round" stroke-linejoin="round" transform="translate(32 32) scale(.78) translate(-33.6 -32.6) rotate(-45 32 32)">' +
+  '<g stroke="#FF4F1F"><rect x="9" y="15" width="28" height="14" rx="7"/><circle cx="43" cy="10" r="5"/></g>' +
+  '<g stroke="#fff"><path d="M34 22H45a8.5 8.5 0 0 1 0 17H33"/><path d="M20 39H45a8.5 8.5 0 0 1 0 17H22a3 3 0 0 0-3 3v4"/></g></g></svg>';
 
 const STYLE = `
 :root{color-scheme:light dark;--bg:#f4f5f7;--card:#fff;--ink:#141a23;--muted:#5b6472;--line:#dfe3e8;--accent:#2f5bea;--accent-ink:#fff;
@@ -27,7 +29,7 @@ body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.55 ui-sans-serif
 .wrap{max-width:560px;margin:0 auto;padding:40px 20px 56px}
 .brand{display:flex;align-items:center;gap:10px;font-weight:600;letter-spacing:-.01em;margin-bottom:20px}
 .brand .host{margin-left:auto;font-weight:400;color:var(--muted);font-size:13px}
-.mark{width:26px;height:26px}.mark rect{fill:var(--accent)}.mark path{stroke:var(--accent-ink)}
+.mark{width:28px;height:28px}
 main{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:28px;box-shadow:0 1px 2px rgba(0,0,0,.04),0 8px 24px -12px rgba(0,0,0,.12)}
 h1{font-size:22px;line-height:1.25;letter-spacing:-.015em;margin:0 0 10px}
 h2{font-size:13px;text-transform:uppercase;letter-spacing:.06em;color:var(--muted);margin:26px 0 10px}
@@ -82,6 +84,7 @@ export function renderPage(title: string, body: string, options: PageOptions = {
   const csp = [
     "default-src 'none'",
     "style-src 'unsafe-inline'",
+    "img-src 'self'",
     options.copy ? `script-src 'sha256-${COPY_SCRIPT_HASH}'` : null,
     `form-action ${["'self'", ...(options.formAction ?? [])].join(" ")}`,
     "frame-ancestors 'none'",
@@ -100,7 +103,7 @@ export function renderPage(title: string, body: string, options: PageOptions = {
   const host = options.host ? `<span class="host">${escapeHtml(options.host)}</span>` : "";
   const html =
     `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">` +
-    `<meta name="robots" content="${options.indexable ? "index" : "noindex"}"><title>${escapeHtml(title)}</title><style>${STYLE}</style></head>` +
+    `<meta name="robots" content="${options.indexable ? "index" : "noindex"}"><title>${escapeHtml(title)}</title><link rel="icon" href="/icon.svg" type="image/svg+xml"><style>${STYLE}</style></head>` +
     `<body><div class="wrap"><div class="brand">${MARK}<span>Genesys Cloud MCP</span>${host}</div><main>${body}</main>` +
     (options.footer ? `<footer>${options.footer}</footer>` : "") +
     `</div>${options.copy ? `<script>${COPY_SCRIPT}</script>` : ""}</body></html>`;

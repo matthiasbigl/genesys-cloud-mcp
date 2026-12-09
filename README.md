@@ -1,9 +1,13 @@
-# Genesys Cloud MCP
+<p align="center"><img src="docs/logo.svg" width="96" height="96" alt="Genesys Cloud MCP logo"></p>
+
+<h1 align="center">Genesys Cloud MCP</h1>
 
 [![CI](https://github.com/matthiasbigl/genesys-cloud-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/matthiasbigl/genesys-cloud-mcp/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
 **Your agent, working in Genesys Cloud as you.** A self-hosted MCP server: you sign in with your own Genesys login, pick the org, and the agent can do there what you can do, nothing more. Nothing is installed in customer orgs. It is free to run on Vercel and keeps no state.
+
+<sub>An unofficial community project, not affiliated with or endorsed by Genesys. Genesys and the Genesys logo are trademarks of Genesys Cloud Services, Inc.</sub>
 
 [![Deploy with Vercel](https://vercel.com/button)](https://vercel.com/new/clone?repository-url=https%3A%2F%2Fgithub.com%2Fmatthiasbigl%2Fgenesys-cloud-mcp&env=GENESYS_CLIENT_ID,GENESYS_CLIENT_SECRET,ALLOWED_EMAILS&envDescription=The%20Genesys%20OAuth%20client%20and%20who%20may%20sign%20in&envLink=https%3A%2F%2Fgithub.com%2Fmatthiasbigl%2Fgenesys-cloud-mcp%23setup&project-name=genesys-cloud-mcp)
 
