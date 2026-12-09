@@ -31,6 +31,11 @@ beforeEach(async () => {
   apiCalls.length = 0;
   genesys = new FakeGenesys();
   genesys.extra = (url, init) => {
+    if (url.hostname === "api.mypurecloud.de" && url.pathname === "/api/v2/flows") {
+      apiCalls.push(`GET /api/v2/flows?${url.searchParams.toString()}`);
+      const known: Record<string, { name: string; type: string }> = { f1: { name: "Main IVR", type: "INBOUNDCALL" }, f2: { name: "Sync", type: "WORKFLOW" } };
+      return Response.json({ entities: url.searchParams.getAll("id").filter((id) => known[id]).map((id) => ({ id, ...known[id] })) });
+    }
     if (url.hostname !== "api.mypurecloud.de" || !url.pathname.startsWith("/api/v2/routing")) return undefined;
     apiCalls.push(`${init?.method ?? "GET"} ${url.pathname}`);
     if (url.pathname === "/api/v2/routing/queues")
@@ -60,9 +65,31 @@ describe("/mcp end to end", () => {
     const r = await rpc("tools/list", {});
     const tools = r.body.result.tools as { name: string; annotations?: { readOnlyHint?: boolean; destructiveHint?: boolean } }[];
     const byName = Object.fromEntries(tools.map((t) => [t.name, t]));
-    expect(Object.keys(byName).sort()).toEqual(["describe", "execute", "execute_write", "inspect_secret_ref", "orgs", "request_secret", "search", "whoami"]);
+    expect(Object.keys(byName).sort()).toEqual(["describe", "execute", "execute_write", "inspect_secret_ref", "orgs", "request_secret", "search", "ui_link", "whoami"]);
+    expect(byName.ui_link!.annotations?.readOnlyHint).toBe(true);
     expect(byName.execute!.annotations?.readOnlyHint).toBe(true);
     expect(byName.execute_write!.annotations?.destructiveHint).toBe(true);
+  });
+
+  it("links objects in the web app, reading flow types with one GET", async () => {
+    const flows = await call("ui_link", { kind: "flow", id: ["f1", "f2", "gone"] });
+    expect(flows.isError).toBe(false);
+    expect(flows.text).toContain("Org One");
+    expect(flows.text).toContain("https://apps.mypurecloud.de/architect/#/inboundcall/flows/f1/latest");
+    expect(flows.text).toContain("https://apps.mypurecloud.de/architect/#/workflow/flows/f2/latest");
+    expect(flows.text).toContain("gone: no flow with this id");
+    expect(apiCalls).toEqual(["GET /api/v2/flows?id=f1&id=f2&id=gone&pageSize=3"]);
+    const script = await call("ui_link", { kind: "script", id: "s1" });
+    expect(script.text).toContain("https://apps.mypurecloud.de/directory/#/admin/scripts/s1");
+    expect(script.text).toContain("inferred");
+  });
+
+  it("finds the upload endpoints with search and shows their form with describe", async () => {
+    const found = await call("search", { query: "upload scripter" });
+    expect(found.text).toContain("/uploads/v2/scripter");
+    const op = await call("describe", { operationId: "postUploadsScripter" });
+    expect(op.text).toContain("execute_write");
+    expect(op.text).toContain("form: { file: { filename, contentType, text | base64, field? }, fields");
   });
 
   it("searches, describes and runs read-only code as the signed-in person", async () => {

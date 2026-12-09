@@ -44,6 +44,7 @@ return body.entities.filter((q) => q.memberCount === 0).map((q) => q.name);
 | `execute_write` | Runs code that may also change data. Marked destructive, so clients can ask you first. Off with `ENABLE_WRITES=false` |
 | `orgs` | The orgs you can work in: your home org and every customer org that trusts it |
 | `whoami` | The org, region and person this connection acts as |
+| `ui_link` | The web app link (Admin, Architect, Scripter) that opens a flow, trigger, rule set, script, queue or other object, so the agent hands you a clickable link |
 | `request_secret` | Gives you a link to type a secret (e.g. a CRM API key) that the agent never sees |
 | `inspect_secret_ref` | Shows a secret reference's name and expiry, never its value |
 

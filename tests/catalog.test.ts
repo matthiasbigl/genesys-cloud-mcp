@@ -160,3 +160,21 @@ describe("matchOperation", () => {
     expect(matchOperation("GET", "/api/v2/routing/queues/a%20b/members")?.operationId).toBe("getRoutingQueueMembers");
   });
 });
+
+describe("upload endpoints", () => {
+  it("search finds them, and describe shows the form and execute_write", () => {
+    expect(searchOperations("upload scripter")[0]?.path).toBe("/uploads/v2/scripter");
+    const uploads = searchOperations("upload", { limit: 50 }).map((o) => o.operationId);
+    expect(uploads).toEqual(expect.arrayContaining(["postUploadsScripter", "postUploadsContactlist", "postUploadsDnclist", "postUploadsPromptResource"]));
+    expect(searchOperations("/uploads/v2/contactlist").map((o) => o.operationId).sort()).toEqual(["postUploadsContactlist", "postUploadsDnclist"]);
+    const op = describeOperation("postUploadsScripter");
+    expect(op).toMatchObject({ method: "POST", path: "/uploads/v2/scripter", readOnly: false });
+    expect(op?.description).toContain('genesys.request({ method: "POST", path: "/uploads/v2/scripter", form: { file: { filename, contentType, text | base64, field? }, fields: { ... } } })');
+    expect(op?.description).toContain("execute_write");
+    expect(describeOperation("postUploadsDnclist")?.description).toContain('fileType: "dnclist"');
+  });
+
+  it("are never matched as an /api/v2 operation", () => {
+    expect(matchOperation("POST", "/uploads/v2/scripter")).toBeNull();
+  });
+});
