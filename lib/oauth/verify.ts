@@ -31,10 +31,10 @@ export async function readAccessToken(cfg: Config, token: string): Promise<Acces
 
 export async function readRefreshToken(cfg: Config, token: string): Promise<RefreshClaims | null> {
   const claims = await unseal<Record<string, unknown>>(cfg.sealKeys, "refresh", token);
-  if (!claims || typeof claims.grt !== "string" || !claims.grt) return null;
+  if (!claims || typeof claims.grt !== "string" || !claims.grt || typeof claims.sat !== "number") return null;
   const identity = pickIdentity(claims);
   if (!identity || !identityStillAllowed(cfg, identity)) return null;
-  return { ...identity, grt: claims.grt };
+  return { ...identity, grt: claims.grt, sat: claims.sat };
 }
 
 /**

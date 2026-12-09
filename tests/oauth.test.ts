@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { config } from "@/lib/config";
 import { seal } from "@/lib/seal";
-import { verifyAccessToken } from "@/lib/oauth/verify";
+import { readRefreshToken, verifyAccessToken } from "@/lib/oauth/verify";
 import { GET as asMetadata } from "@/app/.well-known/oauth-authorization-server/route";
 import { GET as prMetadata } from "@/app/.well-known/oauth-protected-resource/route";
 import { GET as prMetadataMcp } from "@/app/.well-known/oauth-protected-resource/mcp/route";
@@ -109,6 +109,11 @@ describe("happy path", () => {
     expect(refreshed.status).toBe(200);
     const body2 = (await refreshed.json()) as TokenBody;
     expect((await verifyAccessToken(body2.access_token))?.gat).toBe("gat-2");
+
+    // Refreshing never extends the sign-in: the session start stays where it was.
+    const first = await readRefreshToken(config(), body.refresh_token!);
+    const second = await readRefreshToken(config(), body2.refresh_token!);
+    expect(second?.sat).toBe(first?.sat);
 
     // Genesys refresh tokens rotate: the old refresh token is spent.
     const again = await token({ grant_type: "refresh_token", refresh_token: body.refresh_token!, client_id: s.clientId });

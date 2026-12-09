@@ -15,6 +15,25 @@ export const matchOperation: MatchOperation = (method, path) => {
   return match;
 };
 
+/**
+ * Redacts secrets inside the string leaves of a value (and keys, and numbers or booleans
+ * equal to a secret), never in its serialized text: replacing in JSON text breaks the JSON.
+ */
+export function redactValue(value: unknown, secrets: string[], depth = 0): unknown {
+  if (depth > 64) return "[redacted]";
+  if (typeof value === "string") return redactSecrets(value, secrets);
+  if (typeof value === "number" || typeof value === "boolean" || typeof value === "bigint") {
+    return secrets.includes(String(value)) ? "[secret]" : value;
+  }
+  if (Array.isArray(value)) return value.map((v) => redactValue(v, secrets, depth + 1));
+  if (value && typeof value === "object") {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value)) out[redactSecrets(k, secrets)] = redactValue(v, secrets, depth + 1);
+    return out;
+  }
+  return value;
+}
+
 export type ExecuteOutcome = {
   ok: boolean;
   value?: unknown;
@@ -29,12 +48,14 @@ export async function executeCode(session: AccessClaims, code: string, mode: "re
   const requester = createGenesysRequester({ session, mode, matchOperation, signal: abort.signal });
   const usedSecrets: string[] = [];
 
+  // Every response after the first secret is redacted, so code cannot write a secret
+  // into a readable field and read it back later in the same run.
   const request = async (input: unknown): Promise<unknown> => {
     const { resolved, used } = await resolveSecretRefs(input, session);
     usedSecrets.push(...used);
     try {
       const response = await requester.request(resolved);
-      return used.length ? JSON.parse(redactSecrets(JSON.stringify(response), usedSecrets)) : response;
+      return usedSecrets.length ? redactValue(response, usedSecrets) : response;
     } catch (e) {
       throw new Error(redactSecrets(e instanceof Error ? e.message : String(e), usedSecrets));
     }
@@ -44,7 +65,7 @@ export async function executeCode(session: AccessClaims, code: string, mode: "re
   const redact = (s: string) => (usedSecrets.length ? redactSecrets(s, usedSecrets) : s);
   return {
     ok: result.ok,
-    value: result.value === undefined || !usedSecrets.length ? result.value : JSON.parse(redact(JSON.stringify(result.value))),
+    value: usedSecrets.length ? redactValue(result.value, usedSecrets) : result.value,
     error: result.error === undefined ? undefined : redact(result.error),
     logs: result.logs.map(redact),
     calls: requester.calls.map((c) => ({ method: c.method, path: c.path, status: c.status })),
