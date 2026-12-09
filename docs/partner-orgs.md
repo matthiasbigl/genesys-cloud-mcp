@@ -70,9 +70,23 @@ Org: BAWAG Group (org-bawag), region EU (Frankfurt), signed in as you@partner.ex
 
 A secret reference works only in the org it was made for ([secrets](secrets.md)).
 
+## Across a token refresh
+
+The MCP token lasts at most 1 hour; the client then refreshes it. Each org's Genesys token is refreshed too. If that fails (Genesys gave no refresh token for the org, refused the refresh, or the new token acts in another org), the org keeps its previous Genesys token. It is dropped only once that token has less than 10 minutes left. Genesys tokens last as long as the OAuth client's token duration, 24 hours by default.
+
+An org kept with an older token caps the MCP token at that token's expiry, so the client refreshes, and retries Genesys, before it runs out.
+
+Each refresh writes one log line per org, with ids and outcome only, never a token:
+
+```
+{"event":"trusted_org_refresh","user":"<user id>","home_org":"<id>","org":"<id>","outcome":"kept_old_token","reason":"genesys_status_400"}
+```
+
+`outcome` is `refreshed`, `kept_old_token` or `dropped`. `reason` is `no_refresh_token`, `genesys_status_<n>`, `genesys_timeout`, `genesys_unreachable`, `genesys_bad_response`, `org_mismatch` (the new token acts in another org), `org_check_failed` (Genesys did not say which org), or `expired` for a dropped org, whose `refresh_error` says why the refresh failed. Sign-in writes one `sign_in_orgs` line: how many orgs were asked for and collected, which were not collected and which got no refresh token.
+
 ## A new trust
 
-The orgs are collected at sign-in only. When a customer authorizes your org later, reconnect to pick it up. A trust the customer revokes ends that org's token in Genesys, and the next token refresh drops the org.
+The orgs are collected at sign-in only. When a customer authorizes your org later, reconnect to pick it up. A trust the customer revokes makes that org's refresh fail, and the org drops out once its last Genesys token expires.
 
 ## Turning it off
 

@@ -30,7 +30,10 @@ function isNonEmptyString(v: unknown, max = 8192): v is string {
   return typeof v === "string" && v.length > 0 && v.length <= max;
 }
 
-async function tokenRequest(cfg: Config, region: Region, body: URLSearchParams): Promise<GenesysTokens | null> {
+/** Why a token request gave no token: genesys_status_<n>, genesys_timeout, genesys_unreachable or genesys_bad_response. Never holds a token. */
+export type TokenResult = { ok: true; tokens: GenesysTokens } | { ok: false; reason: string };
+
+async function tokenRequestResult(cfg: Config, region: Region, body: URLSearchParams): Promise<TokenResult> {
   let response: Response;
   try {
     response = await fetch(`https://${region.loginHost}/oauth/token`, {
@@ -45,28 +48,37 @@ async function tokenRequest(cfg: Config, region: Region, body: URLSearchParams):
       cache: "no-store",
       signal: AbortSignal.timeout(TIMEOUT_MS),
     });
-  } catch {
-    return null;
+  } catch (e) {
+    return { ok: false, reason: e instanceof Error && e.name === "TimeoutError" ? "genesys_timeout" : "genesys_unreachable" };
   }
   if (!response.ok) {
     await response.body?.cancel().catch(() => {});
-    return null;
+    return { ok: false, reason: `genesys_status_${response.status}` };
   }
+  const bad = { ok: false, reason: "genesys_bad_response" } as const;
   let data: Record<string, unknown>;
   try {
     data = (await response.json()) as Record<string, unknown>;
   } catch {
-    return null;
+    return bad;
   }
-  if (!isNonEmptyString(data.access_token)) return null;
-  if (typeof data.token_type === "string" && data.token_type.toLowerCase() !== "bearer") return null;
+  if (!isNonEmptyString(data.access_token)) return bad;
+  if (typeof data.token_type === "string" && data.token_type.toLowerCase() !== "bearer") return bad;
   const expiresIn = typeof data.expires_in === "number" && Number.isFinite(data.expires_in) && data.expires_in > 0 ? data.expires_in : 0;
-  if (expiresIn <= 0) return null;
+  if (expiresIn <= 0) return bad;
   return {
-    accessToken: data.access_token,
-    refreshToken: isNonEmptyString(data.refresh_token) ? data.refresh_token : undefined,
-    expiresAt: Math.floor(Date.now() / 1000) + Math.floor(expiresIn),
+    ok: true,
+    tokens: {
+      accessToken: data.access_token,
+      refreshToken: isNonEmptyString(data.refresh_token) ? data.refresh_token : undefined,
+      expiresAt: Math.floor(Date.now() / 1000) + Math.floor(expiresIn),
+    },
   };
+}
+
+async function tokenRequest(cfg: Config, region: Region, body: URLSearchParams): Promise<GenesysTokens | null> {
+  const r = await tokenRequestResult(cfg, region, body);
+  return r.ok ? r.tokens : null;
 }
 
 export function exchangeCode(cfg: Config, region: Region, code: string): Promise<GenesysTokens | null> {
@@ -79,6 +91,11 @@ export function exchangeCode(cfg: Config, region: Region, code: string): Promise
 
 export function refreshTokens(cfg: Config, region: Region, refreshToken: string): Promise<GenesysTokens | null> {
   return tokenRequest(cfg, region, new URLSearchParams({ grant_type: "refresh_token", refresh_token: refreshToken }));
+}
+
+/** refreshTokens, saying why when it fails. */
+export function refreshTokensResult(cfg: Config, region: Region, refreshToken: string): Promise<TokenResult> {
+  return tokenRequestResult(cfg, region, new URLSearchParams({ grant_type: "refresh_token", refresh_token: refreshToken }));
 }
 
 async function apiGet(region: Region, accessToken: string, path: string): Promise<Record<string, unknown> | null> {
