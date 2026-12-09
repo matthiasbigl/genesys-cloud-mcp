@@ -152,7 +152,7 @@ describe("orgs that trust the home org", () => {
     expect([...s.jar.keys()]).toEqual([]);
     const listed = await call(s.access_token, "orgs", {});
     for (const o of TRUSTORS) expect(listed.text).toContain(`${o.name} (${o.id})`);
-    expect(listed.text).toContain("Org One (org-1) — home org");
+    expect(listed.text).toContain("Org One (org-1): home org");
   });
 
   it("acts in the org a call names, and in the home org without one", async () => {

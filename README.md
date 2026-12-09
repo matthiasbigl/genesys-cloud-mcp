@@ -51,13 +51,13 @@ Every result starts with the org it ran in, so you always see which customer it 
 
 ### Partner orgs
 
-If customer orgs trust yours (Genesys *authorized organizations*), one connection reaches all of them. When you connect, the server signs you in to your home org and then, through one quick Genesys redirect each, to every org that trusts you; you log in once. Then just say *"let's work in BAWAG"*: the agent passes `org` on each call (`execute`, `execute_write`, `whoami`, the secret tools), and without it, calls go to your home org. In a customer org you act with the roles that org granted your partner org.
+If customer orgs trust yours (Genesys *authorized organizations*), one connection reaches all of them. When you connect, the server signs you in to your home org and then to every org that trusts it, one Genesys redirect each. You log in once. Then say *"let's work in BAWAG"*: the agent passes `org` on each call (`execute`, `execute_write`, `whoami`, the secret tools). Without it, calls go to your home org. In a customer org you act with the roles that org granted your partner org.
 
 If your Genesys browser session is in a customer org when you connect, the server notices (Genesys reports the token's home org) and signs you in to your home org first. The orgs are collected at sign-in, up to 20. When a customer authorizes your org later, reconnect to pick it up. A customer org needs no entry in `ALLOWED_ORG_IDS`: trusting your allowed home org is enough. `TRUSTED_ORGS=off` turns this off.
 
 ## Setup
 
-About 10 minutes. You need admin rights in one Genesys Cloud org in the region you work in, and a free Vercel account.
+About 10 minutes. You need admin rights in one Genesys Cloud org in the region you work in and a free Vercel account.
 
 ```bash
 git clone https://github.com/matthiasbigl/genesys-cloud-mcp && cd genesys-cloud-mcp

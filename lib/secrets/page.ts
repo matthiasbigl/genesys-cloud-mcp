@@ -49,7 +49,7 @@ function sameNonce(a: string, b: string): boolean {
 }
 
 const expired = () =>
-  page(400, "Link invalid or expired", `<p>This link is invalid or has expired. Ask the assistant to request the secret again; it will give you a new link.</p>`);
+  page(400, "Link invalid or expired", `<p>This link is invalid or has expired. Ask the assistant to request the secret again for a new link.</p>`);
 
 function requestDetails(t: SecretTicket): string {
   return `<dl><dt>Secret</dt><dd><code>${esc(t.name)}</code></dd>
@@ -60,7 +60,7 @@ ${t.description ? `<dt>Reason the assistant gave</dt><dd>${esc(t.description)}</
 
 function form(token: string, nonce: string, t: SecretTicket, error?: string): string {
   return `${requestDetails(t)}
-<p class="note">Continue only if you are ${esc(t.email)} and you asked your assistant for this. The assistant never sees what you type here: the server encrypts it, and only this server can use it, for ${esc(t.email)} in this org.</p>
+<p class="note">Continue only if you are ${esc(t.email)} and asked your assistant for this. The assistant never sees what you type here. This server encrypts it, and only this server can use it, for ${esc(t.email)} in this org.</p>
 ${error ? `<p class="error">${esc(error)}</p>` : ""}
 <form method="post" action="${ENTER_PATH}">
 <input type="hidden" name="t" value="${esc(token)}"><input type="hidden" name="csrf" value="${esc(nonce)}">
@@ -130,7 +130,7 @@ export async function handleEnterPost(req: Request, cfg: Config = config()): Pro
     200,
     "Secret sealed",
     `${requestDetails(t)}
-<p>Copy this sealed reference and paste it into the chat with your assistant. It is encrypted: the assistant cannot read the value, and only this server can use it, for ${esc(t.email)} in this org, until ${esc(readableTime(sealed.expiresAt))}.</p>
+<p>Copy this sealed reference and paste it into the chat with your assistant. The assistant cannot read the value inside. Only this server can use it, for ${esc(t.email)} in this org, until ${esc(readableTime(sealed.expiresAt))}.</p>
 <textarea id="ref" readonly spellcheck="false" aria-label="Sealed secret reference">${esc(sealed.ref)}</textarea>
 <div class="actions"><button type="button" class="primary" data-copy="ref">Copy reference</button></div>
 <p class="muted hint">Once pasted, you can close this tab.</p>`,
