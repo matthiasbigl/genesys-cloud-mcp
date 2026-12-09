@@ -32,6 +32,8 @@ const apiCalls: string[] = [];
 /** Orgs whose Genesys login fails during the sign-in chain. */
 let refusedOrgs: Set<string>;
 let n = 0;
+/** The home org Genesys reports for a token that acts in a customer org. */
+let homeOrgOfTrustees = "org-1";
 
 function trusteeFake(): void {
   genesys.extra = (url, init) => {
@@ -53,6 +55,9 @@ function trusteeFake(): void {
     if (tok.startsWith("gat-t-")) {
       const org = tok.slice(6).split(":")[0]!;
       if (url.pathname === "/api/v2/organizations/me") return Response.json({ id: org, name: TRUSTORS.find((o) => o.id === org)?.name });
+      if (url.pathname === "/api/v2/tokens/me" && (init?.method ?? "GET") === "GET") {
+        return Response.json({ organization: { id: org }, homeOrganization: { id: homeOrgOfTrustees, name: "Org One" } });
+      }
       if (url.pathname === "/api/v2/tokens/me") return new Response(null, { status: 202 });
     }
     if (url.pathname.startsWith("/api/v2/routing")) {
@@ -82,7 +87,7 @@ async function back(params: Record<string, string>, jar: Map<string, string>): P
 }
 
 /** Signs in through every Genesys redirect, as a browser with a live Genesys session would. */
-async function partnerSignIn() {
+async function partnerSignIn(opts: { sessionIn?: string } = {}) {
   const clientId = await registerClientId();
   const { verifier, challenge } = pkcePair();
   const page = await authorize({ response_type: "code", client_id: clientId, redirect_uri: REDIRECT, state: "cs", code_challenge: challenge, code_challenge_method: "S256" });
@@ -90,7 +95,13 @@ async function partnerSignIn() {
   const toGenesys = await consent(hiddenState(await page.text()), jar.get("__Host-gcm_csrf"));
   let loc = new URL(toGenesys.headers.get("location")!);
   expect(loc.searchParams.get("target")).toBeNull();
-  let res = await back({ code: "genesys-code", state: loc.searchParams.get("state")! }, jar);
+  const firstCode = opts.sessionIn ? `code-for-${opts.sessionIn}` : "genesys-code";
+  let res = await back({ code: firstCode, state: loc.searchParams.get("state")! }, jar);
+  if (opts.sessionIn) {
+    loc = new URL(res.headers.get("location")!);
+    expect(loc.searchParams.get("target")).toBe("org-1");
+    res = await back({ code: "genesys-code", state: loc.searchParams.get("state")! }, jar);
+  }
   const targets: string[] = [];
   for (let hops = 0; hops < 10; hops += 1) {
     loc = new URL(res.headers.get("location")!);
@@ -126,6 +137,7 @@ beforeEach(() => {
   resetState();
   apiCalls.length = 0;
   refusedOrgs = new Set();
+  homeOrgOfTrustees = "org-1";
   genesys = new FakeGenesys();
   trusteeFake();
   genesys.install();
@@ -164,6 +176,25 @@ describe("orgs that trust the home org", () => {
     expect(unknown.isError).toBe(true);
     expect(unknown.text).toContain("TGW Logistics Group (org-tgw)");
     expect(apiCalls).toEqual([]);
+  });
+
+  it("signs in to the home org when the Genesys session is in a customer org, and revokes that token", async () => {
+    const s = await partnerSignIn({ sessionIn: "org-bawag" });
+    expect(s.targets).toEqual(TRUSTORS.map((o) => o.id));
+    const home = await call(s.access_token, "whoami", {});
+    expect(home.text).toMatch(/^Org: Org One \(org-1\)/);
+    expect(genesys.calls.some((c) => c.method === "DELETE" && c.auth?.startsWith("Bearer gat-t-org-bawag"))).toBe(true);
+  });
+
+  it("refuses when the session's home org is not allowed, naming the home org", async () => {
+    homeOrgOfTrustees = "org-elsewhere";
+    const clientId = await registerClientId();
+    const page = await authorize({ response_type: "code", client_id: clientId, redirect_uri: REDIRECT, code_challenge: pkcePair().challenge, code_challenge_method: "S256" });
+    const jar = new Map<string, string>([["__Host-gcm_csrf", cookieFrom(page)!]]);
+    const toGenesys = await consent(hiddenState(await page.text()), jar.get("__Host-gcm_csrf"));
+    const res = await back({ code: "code-for-org-bawag", state: new URL(toGenesys.headers.get("location")!).searchParams.get("state")! }, jar);
+    expect(res.status).toBe(403);
+    expect(await res.text()).toContain("org-elsewhere");
   });
 
   it("leaves out an org whose Genesys login fails, and keeps the rest", async () => {

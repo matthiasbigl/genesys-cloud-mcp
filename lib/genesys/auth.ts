@@ -148,6 +148,19 @@ export async function fetchOrg(region: Region, accessToken: string): Promise<Org
   return { id: org.id, name: typeof org.name === "string" ? org.name.slice(0, 200) : org.id };
 }
 
+/**
+ * The person's home org, when the token acts somewhere else: a Genesys login lands in
+ * whichever org the browser session is in, which for a partner can be a customer org.
+ * Null when the token acts in its home org or Genesys does not say.
+ */
+export async function fetchHomeOrgIfElsewhere(region: Region, accessToken: string): Promise<OrgRef | null> {
+  const info = await apiGet(region, accessToken, "/api/v2/tokens/me");
+  const at = info?.organization as Record<string, unknown> | undefined;
+  const home = info?.homeOrganization as Record<string, unknown> | undefined;
+  if (!home || !isNonEmptyString(home.id, 128) || !at || !isNonEmptyString(at.id, 128) || home.id === at.id) return null;
+  return { id: home.id, name: typeof home.name === "string" ? home.name.slice(0, 200) : home.id };
+}
+
 /** Best effort: never throws, never reports why. */
 export async function revokeToken(region: Region, accessToken: string): Promise<void> {
   try {
