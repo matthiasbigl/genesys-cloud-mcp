@@ -110,6 +110,18 @@ Functions run in Frankfurt (`fra1`, set in `vercel.json`), next to the Genesys E
 
 Threat model and known limits: [SECURITY.md](SECURITY.md).
 
+## Documentation
+
+- [Getting started](docs/getting-started.md): deploy with `npm run setup` and create the Genesys OAuth client
+- [Connecting clients](docs/connecting-clients.md): claude.ai, Claude Desktop, Claude Code, Cursor
+- [Partner orgs](docs/partner-orgs.md): the orgs that trust yours, and the `org` input
+- [Tools reference](docs/tools.md): each tool, its inputs and what the agent sees
+- [Secrets](docs/secrets.md): handing over an API key the agent never sees
+- [Configuration reference](docs/configuration.md): every environment variable and its default
+- [Running locally and outside Vercel](docs/self-hosting.md)
+- [Security model](docs/security.md)
+- [Troubleshooting](docs/troubleshooting.md)
+
 ## Development
 
 ```bash
@@ -120,7 +132,7 @@ npm run dev              # needs .env.local, see .env.example
 npm run catalog          # rebuild catalog/ from the live spec (a weekly workflow opens a PR)
 ```
 
-To run outside Vercel: `npm run build && node .next/standalone/server.js` on Node 22.
+To run outside Vercel: `npm run build && node .next/standalone/server.js` on Node 22 ([details](docs/self-hosting.md)).
 
 ## Hosting note
 
@@ -128,4 +140,4 @@ Vercel's Hobby plan is free and never bills; it pauses at its limits. Its terms 
 
 ## License
 
-[MIT](LICENSE)
+[MIT](LICENSE). The pages use General Sans by the Indian Type Foundry, from Fontshare, under the ITF Free Font License.
