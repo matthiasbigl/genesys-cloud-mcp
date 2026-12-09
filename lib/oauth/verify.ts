@@ -23,18 +23,37 @@ export function identityStillAllowed(cfg: Config, identity: Identity): boolean {
 
 const MAX_ORGS_IN_TOKEN = 32;
 
+const isToken = (v: unknown): v is string => typeof v === "string" && v.length > 0;
+
 /** The trusted-org list of a token; null when it is malformed, so the whole token is refused. */
-function pickOrgs<K extends "gat" | "grt">(value: unknown, key: K): ({ id: string; name: string } & Record<K, string>)[] | null {
+function pickOrgs<T>(value: unknown, pick: (r: Record<string, unknown>, ref: { id: string; name: string }) => T | null): T[] | null {
   if (value === undefined) return [];
   if (!Array.isArray(value) || value.length > MAX_ORGS_IN_TOKEN) return null;
-  const out: ({ id: string; name: string } & Record<K, string>)[] = [];
+  const out: T[] = [];
   for (const o of value) {
     if (!o || typeof o !== "object") return null;
     const r = o as Record<string, unknown>;
-    if (typeof r.id !== "string" || !r.id || typeof r.name !== "string" || typeof r[key] !== "string" || !r[key]) return null;
-    out.push({ id: r.id, name: r.name, [key]: r[key] } as { id: string; name: string } & Record<K, string>);
+    if (typeof r.id !== "string" || !r.id || typeof r.name !== "string") return null;
+    const org = pick(r, { id: r.id, name: r.name });
+    if (!org) return null;
+    out.push(org);
   }
   return out;
+}
+
+const accessOrg = (r: Record<string, unknown>, ref: { id: string; name: string }): TrustedOrgAccess | null => (isToken(r.gat) ? { ...ref, gat: r.gat } : null);
+
+/** gat and gatExp come together; grt may be missing, but not both. */
+function refreshOrg(r: Record<string, unknown>, ref: { id: string; name: string }): TrustedOrgRefresh | null {
+  const hasGat = r.gat !== undefined || r.gatExp !== undefined;
+  if (hasGat && (!isToken(r.gat) || typeof r.gatExp !== "number" || !Number.isFinite(r.gatExp))) return null;
+  if (r.grt !== undefined && !isToken(r.grt)) return null;
+  if (!hasGat && r.grt === undefined) return null;
+  return {
+    ...ref,
+    ...(hasGat ? { gat: r.gat as string, gatExp: r.gatExp as number } : {}),
+    ...(r.grt !== undefined ? { grt: r.grt as string } : {}),
+  };
 }
 
 export async function readAccessToken(cfg: Config, token: string): Promise<AccessClaims | null> {
@@ -42,7 +61,7 @@ export async function readAccessToken(cfg: Config, token: string): Promise<Acces
   if (!claims || typeof claims.gat !== "string" || !claims.gat) return null;
   const identity = pickIdentity(claims);
   if (!identity || !identityStillAllowed(cfg, identity)) return null;
-  const orgs: TrustedOrgAccess[] | null = pickOrgs(claims.orgs, "gat");
+  const orgs: TrustedOrgAccess[] | null = pickOrgs(claims.orgs, accessOrg);
   if (!orgs) return null;
   return { ...identity, gat: claims.gat, ...(orgs.length ? { orgs } : {}) };
 }
@@ -52,7 +71,7 @@ export async function readRefreshToken(cfg: Config, token: string): Promise<Refr
   if (!claims || typeof claims.grt !== "string" || !claims.grt || typeof claims.sat !== "number") return null;
   const identity = pickIdentity(claims);
   if (!identity || !identityStillAllowed(cfg, identity)) return null;
-  const orgs: TrustedOrgRefresh[] | null = pickOrgs(claims.orgs, "grt");
+  const orgs: TrustedOrgRefresh[] | null = pickOrgs(claims.orgs, refreshOrg);
   if (!orgs) return null;
   return { ...identity, grt: claims.grt, sat: claims.sat, ...(orgs.length ? { orgs } : {}) };
 }

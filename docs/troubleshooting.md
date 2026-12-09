@@ -19,6 +19,12 @@ If your login belongs to several orgs, pick the right one on the Genesys org pic
 
 The orgs that trust yours are collected at sign-in only. Reconnect after a customer authorizes your org. An org is also left out when its trust is disabled, when it is beyond the first 20 that trust yours, when its sign-in fails, or when its token would expire within 10 minutes. The `orgs` tool shows what the connection has.
 
+## An org disappeared
+
+An org that was in the connection is gone after a while, and calls naming it answer `No org "<name>" in this connection`. Its Genesys token could not be refreshed and the previous one expired. Reconnect the connector to collect the orgs again.
+
+To see why, search the Vercel logs for `trusted_org_refresh` with that org's id. `reason` says what failed: `no_refresh_token` (Genesys gave none at sign-in; check that the OAuth client may issue refresh tokens), `genesys_status_<n>` (Genesys refused the refresh, for example because the trust was revoked) or `org_mismatch` (the refreshed token acted in another org). The `sign_in_orgs` line of the sign-in lists the orgs that got no refresh token.
+
 ## HTTP 421: "This deployment does not serve this address"
 
 The server answers only at the host of `PUBLIC_URL`. Older deployment URLs and preview URLs on Vercel get 421, so that an old deployment cannot keep an old allowlist alive. Use the production address. If you added a custom domain, set `PUBLIC_URL` to it, redeploy, add `<new address>/oauth/callback` to the Genesys client, and add the connector again with the new URL. Locally, `127.0.0.1:3000` gets 421 when `PUBLIC_URL` says `localhost:3000`.

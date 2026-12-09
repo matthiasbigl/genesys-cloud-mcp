@@ -30,5 +30,5 @@ export function actIn(s: AccessClaims, org: string | undefined): { ok: true; ses
     return { ok: true, session: { ...home, orgId: o.id, orgName: o.name, gat: o.gat } };
   }
   if (hits.length > 1) return { ok: false, error: `"${wanted}" matches more than one org: ${hits.map((o) => `${o.name} (${o.id})`).join("; ")}. Pass the id.` };
-  return { ok: false, error: `No org "${wanted}" in this connection. It can act in: ${list}. If an org trusts yours but is missing here, reconnect to collect it.` };
+  return { ok: false, error: `No org "${wanted}" in this connection. It can act in: ${list}. If it was there before, it may have dropped out at the last token refresh: reconnect the connector to collect the orgs again.` };
 }

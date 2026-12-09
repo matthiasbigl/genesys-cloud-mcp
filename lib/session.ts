@@ -10,7 +10,11 @@ export type Identity = {
 
 /** An org that trusts the home org (Genesys "authorized organizations"), with a token for it. */
 export type TrustedOrgAccess = { id: string; name: string; gat: string };
-export type TrustedOrgRefresh = { id: string; name: string; grt: string };
+/**
+ * gat, gatExp (Unix seconds): the org's current Genesys token, kept for when its refresh fails.
+ * grt: absent when Genesys gave none. A token sealed before gat was carried has only grt.
+ */
+export type TrustedOrgRefresh = { id: string; name: string; gat?: string; gatExp?: number; grt?: string };
 
 /** gat: the Genesys token of the home org. orgs: the trusted orgs collected at sign-in. */
 export type AccessClaims = Identity & { gat: string; orgs?: TrustedOrgAccess[] };

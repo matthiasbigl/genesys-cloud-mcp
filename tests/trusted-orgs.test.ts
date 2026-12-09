@@ -1,7 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { POST as mcpPost } from "@/app/mcp/route";
 import { GET as callbackGet } from "@/app/oauth/callback/route";
+import { config } from "@/lib/config";
 import { actIn } from "@/lib/mcp/orgs";
+import { readRefreshToken } from "@/lib/oauth/verify";
+import { seal } from "@/lib/seal";
 import type { AccessClaims } from "@/lib/session";
 import {
   authorize,
@@ -34,6 +37,14 @@ let refusedOrgs: Set<string>;
 let n = 0;
 /** The home org Genesys reports for a token that acts in a customer org. */
 let homeOrgOfTrustees = "org-1";
+/** Orgs whose sign-in gives no Genesys refresh token. */
+let noRefreshToken: Set<string>;
+/** Orgs whose Genesys refresh answers this status. */
+let refreshStatus: Map<string, number>;
+/** Orgs whose Genesys refresh hands back a token for another org. */
+let refreshLandsIn: Map<string, string>;
+/** Genesys token lifetime per org at sign-in, in seconds; 86400 otherwise. */
+let lifetime: Map<string, number>;
 
 function trusteeFake(): void {
   genesys.extra = (url, init) => {
@@ -42,10 +53,18 @@ function trusteeFake(): void {
       const f = new URLSearchParams(typeof init?.body === "string" ? init.body : "");
       const code = f.get("code") ?? "";
       const rt = f.get("refresh_token") ?? "";
-      const org = code.startsWith("code-for-") ? code.slice(9) : rt.startsWith("grt-t-") ? rt.slice(6).split(":")[0] : null;
-      if (!org) return undefined;
+      const asked = code.startsWith("code-for-") ? code.slice(9) : rt.startsWith("grt-t-") ? rt.slice(6).split(":")[0] : null;
+      if (!asked) return undefined;
+      const status = rt ? refreshStatus.get(asked) : undefined;
+      if (status) return Response.json({ error: "invalid_grant" }, { status });
+      const org = (rt && refreshLandsIn.get(asked)) || asked;
       n += 1;
-      return Response.json({ access_token: `gat-t-${org}:${n}`, token_type: "bearer", expires_in: 86400, refresh_token: `grt-t-${org}:${n}` });
+      return Response.json({
+        access_token: `gat-t-${org}:${n}`,
+        token_type: "bearer",
+        expires_in: (code && lifetime.get(org)) || 86400,
+        ...(code && noRefreshToken.has(org) ? {} : { refresh_token: `grt-t-${org}:${n}` }),
+      });
     }
     if (!url.hostname.startsWith("api.")) return undefined;
     const tok = auth.slice("Bearer ".length);
@@ -138,12 +157,134 @@ beforeEach(() => {
   apiCalls.length = 0;
   refusedOrgs = new Set();
   homeOrgOfTrustees = "org-1";
+  noRefreshToken = new Set();
+  refreshStatus = new Map();
+  refreshLandsIn = new Map();
+  lifetime = new Map();
   genesys = new FakeGenesys();
   trusteeFake();
   genesys.install();
 });
 
-afterEach(() => vi.unstubAllGlobals());
+afterEach(() => {
+  vi.unstubAllGlobals();
+  vi.useRealTimers();
+  vi.restoreAllMocks();
+});
+
+async function refresh(refreshToken: string, clientId: string) {
+  const res = await token({ grant_type: "refresh_token", refresh_token: refreshToken, client_id: clientId });
+  expect(res.status).toBe(200);
+  return (await res.json()) as { access_token: string; refresh_token: string; expires_in: number };
+}
+
+/** The structured log lines written while fn runs. */
+async function logged<T>(fn: () => Promise<T>): Promise<{ result: T; raw: string[]; lines: Record<string, unknown>[] }> {
+  const raw: string[] = [];
+  const spy = vi.spyOn(console, "log").mockImplementation((...args: unknown[]) => void raw.push(args.map(String).join(" ")));
+  try {
+    const result = await fn();
+    return { result, raw, lines: raw.flatMap((l) => (l.startsWith("{") ? [JSON.parse(l) as Record<string, unknown>] : [])) };
+  } finally {
+    spy.mockRestore();
+  }
+}
+
+const outcome = (lines: Record<string, unknown>[], org: string) => lines.find((l) => l.event === "trusted_org_refresh" && l.org === org);
+const QUEUES = "await genesys.request({ method: 'GET', path: '/api/v2/routing/queues' }); return 1;";
+
+describe("trusted orgs across a token refresh", () => {
+  it("keeps an org that has no Genesys refresh token, with its token from sign-in", async () => {
+    noRefreshToken = new Set(["org-bawag"]);
+    const s = await partnerSignIn();
+    const { result, lines } = await logged(() => refresh(s.refresh_token, s.clientId));
+    expect(outcome(lines, "org-bawag")).toMatchObject({ user: "user-1", home_org: "org-1", outcome: "kept_old_token", reason: "no_refresh_token" });
+    expect(outcome(lines, "org-tgw")).toMatchObject({ outcome: "refreshed" });
+    const r = await call(result.access_token, "execute", { code: QUEUES, org: "BAWAG Group" });
+    expect(r.isError).toBe(false);
+    expect(r.text).toMatch(/^Org: BAWAG Group \(org-bawag\)/);
+    expect(apiCalls).toEqual(["gat-t-org-bawag /api/v2/routing/queues"]);
+  });
+
+  it("keeps an org whose Genesys refresh is refused, and says the status", async () => {
+    refreshStatus = new Map([["org-a1-prod", 400]]);
+    const s = await partnerSignIn();
+    const { result, lines } = await logged(() => refresh(s.refresh_token, s.clientId));
+    expect(outcome(lines, "org-a1-prod")).toMatchObject({ outcome: "kept_old_token", reason: "genesys_status_400" });
+    const r = await call(result.access_token, "whoami", { org: "A1TelekomAustriaPROD" });
+    expect(r.isError).toBe(false);
+    for (const o of TRUSTORS) expect((await call(result.access_token, "orgs", {})).text).toContain(o.id);
+  });
+
+  it("keeps the old token when the refresh lands in another org, and revokes the stray token", async () => {
+    refreshLandsIn = new Map([["org-bawag-dev", "org-bawag"]]);
+    const s = await partnerSignIn();
+    const { result, lines } = await logged(() => refresh(s.refresh_token, s.clientId));
+    expect(outcome(lines, "org-bawag-dev")).toMatchObject({ outcome: "kept_old_token", reason: "org_mismatch" });
+    expect(genesys.calls.some((c) => c.method === "DELETE" && c.auth?.startsWith("Bearer gat-t-org-bawag:"))).toBe(true);
+    const r = await call(result.access_token, "execute", { code: QUEUES, org: "Bawaggroup-DEV" });
+    expect(r.text).toMatch(/^Org: Bawaggroup-DEV \(org-bawag-dev\)/);
+    expect(apiCalls).toEqual(["gat-t-org-bawag-dev /api/v2/routing/queues"]);
+  });
+
+  it("drops an org whose old token is near expiry, without shortening the others", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    noRefreshToken = new Set(["org-a1-dev"]);
+    lifetime = new Map([["org-a1-dev", 1200]]);
+    const s = await partnerSignIn();
+    vi.setSystemTime(Date.now() + 700 * 1000);
+    const { result, lines } = await logged(() => refresh(s.refresh_token, s.clientId));
+    expect(outcome(lines, "org-a1-dev")).toMatchObject({ outcome: "dropped", reason: "expired", refresh_error: "no_refresh_token" });
+    expect(result.expires_in).toBeGreaterThan(3000);
+    const r = await call(result.access_token, "whoami", { org: "org-a1-dev" });
+    expect(r.isError).toBe(true);
+    expect(r.text).toContain("dropped out at the last token refresh");
+    expect(r.text).toContain("reconnect the connector");
+  });
+
+  it("caps the MCP token at an old token that still lasts long enough", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    noRefreshToken = new Set(["org-a1-dev"]);
+    lifetime = new Map([["org-a1-dev", 2400]]);
+    const s = await partnerSignIn();
+    vi.setSystemTime(Date.now() + 600 * 1000);
+    const result = await refresh(s.refresh_token, s.clientId);
+    expect(result.expires_in).toBeLessThanOrEqual(2400 - 600 - 60);
+    expect(result.expires_in).toBeGreaterThanOrEqual(600);
+    expect((await call(result.access_token, "whoami", { org: "org-a1-dev" })).isError).toBe(false);
+  });
+
+  it("still keeps the org at the second refresh", async () => {
+    noRefreshToken = new Set(["org-bawag"]);
+    refreshStatus = new Map([["org-a1-prod", 400]]);
+    const s = await partnerSignIn();
+    const first = await refresh(s.refresh_token, s.clientId);
+    const { result, lines } = await logged(() => refresh(first.refresh_token, s.clientId));
+    expect(outcome(lines, "org-bawag")).toMatchObject({ outcome: "kept_old_token", reason: "no_refresh_token" });
+    expect(outcome(lines, "org-a1-prod")).toMatchObject({ outcome: "kept_old_token", reason: "no_refresh_token" });
+    expect(outcome(lines, "org-tgw")).toMatchObject({ outcome: "refreshed" });
+    const listed = (await call(result.access_token, "orgs", {})).text;
+    for (const o of TRUSTORS) expect(listed).toContain(o.id);
+  });
+
+  it("logs ids and outcomes at sign-in and refresh, never a token", async () => {
+    noRefreshToken = new Set(["org-bawag"]);
+    refreshStatus = new Map([["org-a1-prod", 400]]);
+    refusedOrgs = new Set(["org-a1-dev"]);
+    const { result: s, raw: atSignIn, lines: signInLines } = await logged(() => partnerSignIn());
+    expect(signInLines.find((l) => l.event === "sign_in_orgs")).toMatchObject({
+      user: "user-1",
+      home_org: "org-1",
+      orgs_asked: 5,
+      orgs_collected: 4,
+      not_collected: ["org-a1-dev"],
+      no_refresh_token: ["org-bawag"],
+    });
+    const { raw: atRefresh, lines } = await logged(() => refresh(s.refresh_token, s.clientId));
+    expect(lines.filter((l) => l.event === "trusted_org_refresh")).toHaveLength(4);
+    for (const line of [...atSignIn, ...atRefresh]) expect(line).not.toMatch(/gat-|grt-|ey[A-Za-z0-9_-]{20}/);
+  });
+});
 
 describe("orgs that trust the home org", () => {
   it("collects a token for each at sign-in, one Genesys redirect per org, and clears its cookies", async () => {
@@ -236,6 +377,22 @@ describe("orgs that trust the home org", () => {
     }
     expect(res.status).toBe(400);
     expect(res.headers.get("location")).toBeNull();
+  });
+});
+
+describe("the orgs in a refresh token", () => {
+  const base = { sub: "user-1", email: "admin@example.com", orgId: "org-1", orgName: "Org One", region: "mypurecloud.de", clientId: "c", grt: "g", sat: 1 };
+  const read = async (orgs: unknown[]) => readRefreshToken(config(), await seal(config().sealKeys, "refresh", { ...base, orgs }, 600));
+
+  it("reads a token sealed before access tokens were carried, and one with an access token and no refresh token", async () => {
+    expect((await read([{ id: "a", name: "A", grt: "r" }]))?.orgs).toEqual([{ id: "a", name: "A", grt: "r" }]);
+    expect((await read([{ id: "a", name: "A", gat: "t", gatExp: 5 }]))?.orgs).toEqual([{ id: "a", name: "A", gat: "t", gatExp: 5 }]);
+  });
+
+  it("refuses an org with neither token, or an access token without its expiry", async () => {
+    expect(await read([{ id: "a", name: "A" }])).toBeNull();
+    expect(await read([{ id: "a", name: "A", gat: "t", grt: "r" }])).toBeNull();
+    expect(await read([{ id: "a", name: "A", gat: "", gatExp: 5 }])).toBeNull();
   });
 });
 

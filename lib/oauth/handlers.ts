@@ -1,8 +1,8 @@
 import { config, isAllowedIdentity, type Config } from "@/lib/config";
-import { exchangeCode, fetchHomeOrgIfElsewhere, fetchIdentity, fetchOrg, fetchTrustedOrgs, genesysClient, refreshTokens, revokeToken, type OrgRef } from "@/lib/genesys/auth";
+import { exchangeCode, fetchHomeOrgIfElsewhere, fetchIdentity, fetchOrg, fetchTrustedOrgs, genesysClient, refreshTokens, refreshTokensResult, revokeToken, type OrgRef } from "@/lib/genesys/auth";
 import type { Region } from "@/lib/regions";
 import { seal, unseal } from "@/lib/seal";
-import type { AccessClaims, Identity, RefreshClaims } from "@/lib/session";
+import type { AccessClaims, Identity, RefreshClaims, TrustedOrgRefresh } from "@/lib/session";
 import { registerClient, resolveClient, type ClientRecord } from "./clients";
 import { clientRef, PKCE_CHALLENGE, pkceMatches, randomToken, safeEqual, sha256 } from "./crypto";
 import {
@@ -61,6 +61,13 @@ type CodeClaims = Identity & {
 
 /** A trusted org's token must outlive this, or it is left out instead of shortening the whole session. */
 const TRUSTED_MIN_LIFETIME_SECONDS = 600;
+
+const lastsLongEnough = (gatExp: number, now: number) => gatExp - now - 60 >= TRUSTED_MIN_LIFETIME_SECONDS;
+
+/** One JSON line to the server log. Ids and outcomes only, never a token. */
+function logEvent(event: string, fields: Record<string, unknown>): void {
+  console.log(JSON.stringify({ event, ...fields }));
+}
 
 function guard(handler: (cfg: Config) => Promise<Response>, onError: () => Response): Promise<Response> {
   let cfg: Config;
@@ -308,10 +315,19 @@ async function continueChain(cfg: Config, request: Request, p: Pending, region: 
     if (g) orgs.push(g.grant);
   }
   orgs.push(...fresh.map((f) => f.grant));
-  return finishSignIn(cfg, p, region, home.who, home.grant, orgs, clears);
+  return finishSignIn(cfg, p, region, home.who, home.grant, orgs, clears, todo);
 }
 
-async function finishSignIn(cfg: Config, p: Pending, region: Region, who: HomeWho, home: Grant, orgs: Grant[], cookies: string[]): Promise<Response> {
+async function finishSignIn(cfg: Config, p: Pending, region: Region, who: HomeWho, home: Grant, orgs: Grant[], cookies: string[], asked: OrgRef[] = []): Promise<Response> {
+  logEvent("sign_in_orgs", {
+    user: who.sub,
+    home_org: home.id,
+    home_refresh_token: home.grt !== null,
+    orgs_asked: asked.length,
+    orgs_collected: orgs.length,
+    not_collected: asked.filter((a) => !orgs.some((o) => o.id === a.id)).map((a) => a.id),
+    no_refresh_token: orgs.filter((o) => !o.grt).map((o) => o.id),
+  });
   const code: CodeClaims = {
     sub: who.sub,
     email: who.email,
@@ -399,7 +415,7 @@ function tokenError(error: string, description: string, status = 400): Response 
 async function issueTokens(cfg: Config, identity: Identity, gat: string, gatExp: number, grt: string | null, sat: number, trusted: Grant[] = []): Promise<Response> {
   const now = Math.floor(Date.now() / 1000);
   const sessionLeft = sat + SESSION_MAX_SECONDS - now;
-  const orgs = trusted.filter((o) => o.gatExp - now - 60 >= TRUSTED_MIN_LIFETIME_SECONDS);
+  const orgs = trusted.filter((o) => lastsLongEnough(o.gatExp, now));
   const expiresIn = Math.min(ACCESS_TTL_MAX_SECONDS, gatExp - now - 60, sessionLeft, ...orgs.map((o) => o.gatExp - now - 60));
   if (expiresIn < 60) return tokenError("invalid_grant", "The sign-in has expired. Sign in again.");
   const access: AccessClaims = { ...identity, gat, ...(orgs.length ? { orgs: orgs.map(({ id, name, gat }) => ({ id, name, gat })) } : {}) };
@@ -409,8 +425,8 @@ async function issueTokens(cfg: Config, identity: Identity, gat: string, gatExp:
     expires_in: expiresIn,
   };
   if (grt && sessionLeft > ACCESS_TTL_MAX_SECONDS) {
-    const refreshable = orgs.flatMap(({ id, name, grt }) => (grt ? [{ id, name, grt }] : []));
-    const refresh: RefreshClaims = { ...identity, grt, sat, ...(refreshable.length ? { orgs: refreshable } : {}) };
+    const carried: TrustedOrgRefresh[] = orgs.map(({ id, name, gat, gatExp, grt }) => ({ id, name, gat, gatExp, ...(grt ? { grt } : {}) }));
+    const refresh: RefreshClaims = { ...identity, grt, sat, ...(carried.length ? { orgs: carried } : {}) };
     body.refresh_token = await seal(cfg.sealKeys, "refresh", refresh, sessionLeft);
   }
   return json(body, 200, CORS);
@@ -469,23 +485,48 @@ async function refreshTokenGrant(cfg: Config, form: URLSearchParams): Promise<Re
     await revokeToken(region, tokens.accessToken);
     return tokenError("invalid_grant", "The refresh token is not valid.");
   }
-  const trusted = (
-    await Promise.all(
-      (claims.orgs ?? []).map(async (o): Promise<Grant | null> => {
-        const t = await refreshTokens(cfg, region, o.grt);
-        if (!t) return null;
-        const org = await fetchOrg(region, t.accessToken);
-        if (!org || org.id !== o.id) {
-          await revokeToken(region, t.accessToken);
-          return null;
-        }
-        return { id: o.id, name: org.name || o.name, gat: t.accessToken, gatExp: t.expiresAt, grt: t.refreshToken ?? null };
-      }),
-    )
-  ).filter((o): o is Grant => o !== null);
+  const now = Math.floor(Date.now() / 1000);
+  const trusted = (await Promise.all((claims.orgs ?? []).map((o) => refreshTrustedOrg(cfg, region, o, now, claims)))).filter((o): o is Grant => o !== null);
   const { grt: _old, sat, orgs: _orgs, ...rest } = claims;
   const identity: Identity = { ...rest, email: who.email, orgName: who.orgName || claims.orgName };
   return issueTokens(cfg, identity, tokens.accessToken, tokens.expiresAt, tokens.refreshToken ?? null, sat, trusted);
+}
+
+/** Failures after which a Genesys refresh token is worth trying again next time. */
+const retryable = (reason: string) => /^genesys_(timeout|unreachable|bad_response|status_(429|5\d\d))$/.test(reason);
+
+/**
+ * A trusted org's token for the next MCP token: refreshed, or else the one it had, while that
+ * still lasts TRUSTED_MIN_LIFETIME_SECONDS. Null drops the org. Logs one line either way.
+ */
+async function refreshTrustedOrg(cfg: Config, region: Region, o: TrustedOrgRefresh, now: number, home: RefreshClaims): Promise<Grant | null> {
+  const log = (outcome: "refreshed" | "kept_old_token" | "dropped", reason?: string, refreshError?: string) =>
+    logEvent("trusted_org_refresh", { user: home.sub, home_org: home.orgId, org: o.id, outcome, ...(reason ? { reason } : {}), ...(refreshError ? { refresh_error: refreshError } : {}) });
+
+  let failure = "no_refresh_token";
+  let grt: string | null = null;
+  if (o.grt) {
+    const r = await refreshTokensResult(cfg, region, o.grt);
+    if (r.ok) {
+      const org = await fetchOrg(region, r.tokens.accessToken);
+      if (org && org.id === o.id) {
+        log("refreshed");
+        return { id: o.id, name: org.name || o.name, gat: r.tokens.accessToken, gatExp: r.tokens.expiresAt, grt: r.tokens.refreshToken ?? null };
+      }
+      await revokeToken(region, r.tokens.accessToken);
+      failure = org ? "org_mismatch" : "org_check_failed";
+      if (!org) grt = r.tokens.refreshToken ?? o.grt;
+    } else {
+      failure = r.reason;
+      if (retryable(r.reason)) grt = o.grt;
+    }
+  }
+  if (o.gat && o.gatExp !== undefined && lastsLongEnough(o.gatExp, now)) {
+    log("kept_old_token", failure);
+    return { id: o.id, name: o.name, gat: o.gat, gatExp: o.gatExp, grt };
+  }
+  log("dropped", "expired", failure);
+  return null;
 }
 
 export function handleToken(request: Request): Promise<Response> {
