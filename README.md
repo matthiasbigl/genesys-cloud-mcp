@@ -51,13 +51,13 @@ Every result starts with the org it ran in, so you always see which customer it 
 
 ### Partner orgs
 
-If customer orgs trust yours (Genesys *authorized organizations*), one connection reaches all of them. When you connect, the server signs you in to your home org and then, through one quick Genesys redirect each, to every org that trusts you; you log in once. Then just say *"let's work in BAWAG"*: the agent passes `org` on each call (`execute`, `execute_write`, `whoami`, the secret tools), and without it, calls go to your home org. In a customer org you act with the roles that org granted your partner org.
+If customer orgs trust yours (Genesys *authorized organizations*), one connection reaches all of them. When you connect, the server signs you in to your home org and then to every org that trusts it, one Genesys redirect each. You log in once. Then say *"let's work in BAWAG"*: the agent passes `org` on each call (`execute`, `execute_write`, `whoami`, the secret tools). Without it, calls go to your home org. In a customer org you act with the roles that org granted your partner org.
 
 If your Genesys browser session is in a customer org when you connect, the server notices (Genesys reports the token's home org) and signs you in to your home org first. The orgs are collected at sign-in, up to 20. When a customer authorizes your org later, reconnect to pick it up. A customer org needs no entry in `ALLOWED_ORG_IDS`: trusting your allowed home org is enough. `TRUSTED_ORGS=off` turns this off.
 
 ## Setup
 
-About 10 minutes. You need admin rights in one Genesys Cloud org in the region you work in, and a free Vercel account.
+About 10 minutes. You need admin rights in one Genesys Cloud org in the region you work in and a free Vercel account.
 
 ```bash
 git clone https://github.com/matthiasbigl/genesys-cloud-mcp && cd genesys-cloud-mcp
@@ -110,6 +110,18 @@ Functions run in Frankfurt (`fra1`, set in `vercel.json`), next to the Genesys E
 
 Threat model and known limits: [SECURITY.md](SECURITY.md).
 
+## Documentation
+
+- [Getting started](docs/getting-started.md): deploy with `npm run setup` and create the Genesys OAuth client
+- [Connecting clients](docs/connecting-clients.md): claude.ai, Claude Desktop, Claude Code, Cursor
+- [Partner orgs](docs/partner-orgs.md): the orgs that trust yours, and the `org` input
+- [Tools reference](docs/tools.md): each tool, its inputs and what the agent sees
+- [Secrets](docs/secrets.md): handing over an API key the agent never sees
+- [Configuration reference](docs/configuration.md): every environment variable and its default
+- [Running locally and outside Vercel](docs/self-hosting.md)
+- [Security model](docs/security.md)
+- [Troubleshooting](docs/troubleshooting.md)
+
 ## Development
 
 ```bash
@@ -120,7 +132,7 @@ npm run dev              # needs .env.local, see .env.example
 npm run catalog          # rebuild catalog/ from the live spec (a weekly workflow opens a PR)
 ```
 
-To run outside Vercel: `npm run build && node .next/standalone/server.js` on Node 22.
+To run outside Vercel: `npm run build && node .next/standalone/server.js` on Node 22 ([details](docs/self-hosting.md)).
 
 ## Hosting note
 
@@ -128,4 +140,4 @@ Vercel's Hobby plan is free and never bills; it pauses at its limits. Its terms 
 
 ## License
 
-[MIT](LICENSE)
+[MIT](LICENSE). The pages use General Sans by the Indian Type Foundry, from Fontshare, under the ITF Free Font License.

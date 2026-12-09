@@ -88,13 +88,13 @@ export function registerTools(server: McpServer): void {
     {
       title: "Orgs this connection can work in",
       description:
-        "Lists the Genesys Cloud orgs you can act in: your home org and every org that trusts it (customer orgs that authorized your partner org). Pass one as org to execute, execute_write and the other tools; without org they act in your home org.",
+        "Lists the Genesys Cloud orgs this connection can act in: the home org and every customer org that trusts it (authorized the home org as a partner). Pass a name or id as org to execute, execute_write, whoami, request_secret or inspect_secret_ref; without org they act in the home org.",
       inputSchema: z.object({}),
       annotations: { readOnlyHint: true, openWorldHint: false },
     },
     async (_args, ctx) => {
       const choices = orgChoices(session(ctx));
-      const lines = choices.map((o) => `- ${o.name} (${o.id})${o.home ? " — home org, the default" : ""}`);
+      const lines = choices.map((o) => `- ${o.name} (${o.id})${o.home ? ": home org, the default" : ""}`);
       const tail = choices.length === 1 ? "\n\nNo other org trusts your home org, or none was collected at sign-in. Reconnect after a customer org authorizes yours." : "";
       return text(`Orgs you can work in:\n${lines.join("\n")}${tail}`);
     },
@@ -166,7 +166,7 @@ export function registerTools(server: McpServer): void {
       "execute_write",
       {
         title: "Run code that may change data in Genesys Cloud",
-        description: `Like execute, but operations that create, change or delete data are allowed. Acts with the person's full rights in the signed-in org: say what will change before calling. ${CODE_HELP}`,
+        description: `Like execute, but operations that create, change or delete data are allowed. Acts with the person's full rights in that org: tell the person what will change before calling. ${CODE_HELP}`,
         inputSchema: z.object({ code: z.string().min(1).max(50_000), org: ORG_FIELD }),
         annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
       },
@@ -182,7 +182,7 @@ export function registerTools(server: McpServer): void {
     {
       title: "Ask the person for a secret",
       description:
-        "When an API call needs a secret (API key, password), ask the person for it without ever seeing it: returns a link where they type it; they paste back a sealed ref you pass as { \"$secret\": \"<ref>\" }.",
+        "Use when an API call needs a secret such as an API key or password. Returns a link where the person types it, so you never see the value. They paste back a sealed ref; pass it in a request body or query as { \"$secret\": \"<ref>\" }.",
       inputSchema: z.object({
         name: z.string().regex(/^[a-z0-9_-]{1,40}$/),
         description: z.string().max(300).optional(),
@@ -201,7 +201,7 @@ export function registerTools(server: McpServer): void {
     "inspect_secret_ref",
     {
       title: "Check a secret ref",
-      description: "Tells whether a pasted secret ref is valid for this person and org, its name and expiry. Never reveals the value.",
+      description: "Tells whether a pasted secret ref is valid for this person and org, and gives its name and expiry. Never reveals the value.",
       inputSchema: z.object({ ref: z.string().max(16_384), org: ORG_FIELD }),
       annotations: { readOnlyHint: true, openWorldHint: false },
     },
