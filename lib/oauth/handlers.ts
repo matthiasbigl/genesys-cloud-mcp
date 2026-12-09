@@ -1,5 +1,5 @@
 import { config, isAllowedIdentity, type Config } from "@/lib/config";
-import { exchangeCode, fetchIdentity, fetchOrg, fetchTrustedOrgs, genesysClient, refreshTokens, revokeToken, type OrgRef } from "@/lib/genesys/auth";
+import { exchangeCode, fetchHomeOrgIfElsewhere, fetchIdentity, fetchOrg, fetchTrustedOrgs, genesysClient, refreshTokens, revokeToken, type OrgRef } from "@/lib/genesys/auth";
 import type { Region } from "@/lib/regions";
 import { seal, unseal } from "@/lib/seal";
 import type { AccessClaims, Identity, RefreshClaims } from "@/lib/session";
@@ -42,7 +42,8 @@ type Pending = {
   nonce: string;
 };
 type ConsentState = Pending & { stage: "consent" };
-type LoginState = Pending & { stage: "login"; region: string };
+/** homeHop: this login was sent back to the person's home org once already. */
+type LoginState = Pending & { stage: "login"; region: string; homeHop?: boolean };
 /** Collecting tokens for the orgs that trust the home org, one Genesys redirect each: todo[at] is the one being signed in to. */
 type ChainState = Pending & { stage: "chain"; region: string; todo: OrgRef[]; at: number };
 
@@ -352,15 +353,18 @@ export function handleCallback(request: Request): Promise<Response> {
       await revokeToken(region, tokens.accessToken);
       return clientRedirect(cfg, pending, { error: "server_error" }, CLEAR_CSRF_COOKIE);
     }
+    const homeOrg = await fetchHomeOrgIfElsewhere(region, tokens.accessToken);
+    if (homeOrg) {
+      // The Genesys session was in a customer org: sign in to the home org instead, once.
+      await revokeToken(region, tokens.accessToken);
+      if (claims.homeHop === true || !orgAllowed(cfg, homeOrg.id)) return notAllowedPage(homeOrg.id, homeOrg.name);
+      const again: LoginState = { ...pending, stage: "login", region: region.id, homeHop: true };
+      const sealed = await seal(cfg.sealKeys, "state", again, STATE_TTL_SECONDS);
+      return redirect(genesysAuthorizeUrl(cfg, region, sealed, homeOrg.id), 302, csrfCookie(pending.nonce, STATE_TTL_SECONDS));
+    }
     if (!isAllowedIdentity(cfg, who.email, who.orgId)) {
       await revokeToken(region, tokens.accessToken);
-      return htmlPage(
-        "Not allowed",
-        `<h1>Not allowed</h1><p class="error">This Genesys Cloud login may not use this server.</p>` +
-          `<dl><dt>Org</dt><dd>${escapeHtml(who.orgName)}<br><code>${escapeHtml(who.orgId)}</code></dd></dl>` +
-          `<p class="muted">If this is your org, add this id to <code>ALLOWED_ORG_IDS</code>: paste it into <code>npm run setup</code>, or set it in Vercel and redeploy. Then connect again. Your Genesys session for this app has been signed out; you can close this window.</p>`,
-        { status: 403, setCookie: CLEAR_CSRF_COOKIE },
-      );
+      return notAllowedPage(who.orgId, who.orgName);
     }
 
     const home: Grant = { id: who.orgId, name: who.orgName, gat: tokens.accessToken, gatExp: tokens.expiresAt, grt: tokens.refreshToken ?? null };
@@ -370,6 +374,20 @@ export function handleCallback(request: Request): Promise<Response> {
     const cookie = await grantCookie(cfg, pending.nonce, 0, home, homeWho);
     return nextTrustedOrg(cfg, pending, region, trusted, 0, [cookie]);
   }, () => errorPage("Something went wrong on the server.", 500, CLEAR_CSRF_COOKIE));
+}
+
+function orgAllowed(cfg: Config, orgId: string): boolean {
+  return cfg.allowedOrgIds === null || cfg.allowedOrgIds.has(orgId);
+}
+
+function notAllowedPage(orgId: string, orgName: string): Response {
+  return htmlPage(
+    "Not allowed",
+    `<h1>Not allowed</h1><p class="error">This Genesys Cloud login may not use this server.</p>` +
+      `<dl><dt>Org</dt><dd>${escapeHtml(orgName)}<br><code>${escapeHtml(orgId)}</code></dd></dl>` +
+      `<p class="muted">If this is your org, add this id to <code>ALLOWED_ORG_IDS</code>: paste it into <code>npm run setup</code>, or set it in Vercel and redeploy. Then connect again. Your Genesys session for this app has been signed out; you can close this window.</p>`,
+    { status: 403, setCookie: CLEAR_CSRF_COOKIE },
+  );
 }
 
 // ---- POST /oauth/token -------------------------------------------------------
