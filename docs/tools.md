@@ -13,7 +13,7 @@ The agent does not get one tool per endpoint. It gets the Genesys Cloud Platform
 | `request_secret` | `name`, `description?`, `org?` | no |
 | `inspect_secret_ref` | `ref`, `org?` | no |
 
-`org` is the name or id of an org from the `orgs` tool; without it a call acts in the home org ([partner orgs](partner-orgs.md)). Any tool answer longer than 24,000 characters is cut, with a note telling the agent to return less.
+`org` is the name or id of an org from the `orgs` tool; without it a call acts in the home org ([partner orgs](partner-orgs.md)). Any tool answer longer than 24,000 characters is cut, with a note telling the agent to return less; the [before-state](#before-state) block of `execute_write` has its own cap.
 
 ## search
 
@@ -113,6 +113,38 @@ The server GETs `from` and streams the body straight into a `PUT` (the default) 
 A path under `/uploads/v2/` (for example `/uploads/v2/scripter` or `/uploads/v2/contactlist`) goes to `https://apps.<region>`, as the Genesys docs name it, with your token and the form as multipart data. The file is at most 1 MB; `file.field` names its form field (default `file`).
 
 Some writes are never sent, in either tool: to roles and grants, OAuth clients, org trusts, integration credentials, passwords, identity providers and org security settings. The full list is in [SECURITY.md](../SECURITY.md); `WRITE_DENY_EXTRA` adds to it.
+
+### Before-state
+
+Before each PUT, PATCH or DELETE that code sends with `genesys.request()` in `execute_write`, the server GETs the same path (no query, same org and token) to read what the write replaces. Nothing is stored: the result carries it in its own `beforeState` block, after `Result`, as a list in call order:
+
+```
+beforeState: what each PUT, PATCH and DELETE replaced, read by the server with a GET just before it; not part of the result. To roll back, GET the object for its current version, then PUT the before state back with that version. A DELETE cannot be truly undone: a recreated object gets a new id.
+[
+ {
+  "method": "PUT",
+  "path": "/api/v2/routing/queues/7b3e0c1a-…",
+  "operationId": "putRoutingQueue",
+  "status": 200,
+  "before": { "id": "7b3e0c1a-…", "name": "Sales", "version": 3, "description": "old" }
+ },
+ {
+  "method": "DELETE",
+  "path": "/api/v2/alerting/alerts/all",
+  "operationId": "deleteAlertingAlertsAll",
+  "status": null,
+  "before": "no before-state: no GET for this path"
+ }
+]
+```
+
+- Only when the catalog has a read-only GET with the same path template. Actions such as `/publish`, jobs and paths without one say `no before-state: no GET for this path`. POSTs, uploads, `fetchSigned` and `transfer` get no entry.
+- The GET counts as one of the run's 100 calls and is listed under `API calls` as `(before-state read)`. When it would be the call past the limit it is skipped and the entry says so; the write still goes out.
+- A GET that fails (a 404, a timeout) does not stop the write: the entry has its status and `no before-state: ...`.
+- All entries together hold at most 50 KB of bodies; one that does not fit has `before: "too large: N bytes"`. This is apart from the 100 KB result and the 24,000-character cut, which apply to the main block only.
+- The code never sees any of this: `request()` resolves exactly as before, and the return value is untouched.
+
+To roll back, Genesys needs the object's current `version` (optimistic locking), so GET it first and PUT the before state with that version. A deleted object cannot be brought back as it was: creating it again gives it a new id, and whatever pointed at the old id stays broken.
 
 Every call also writes one line to the server's audit log ([configuration](configuration.md#audit-log)). What the agent reads is not masked.
 

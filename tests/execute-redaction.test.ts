@@ -41,6 +41,16 @@ describe("secret redaction in execute", () => {
     expect(out.logs.join("\n")).not.toContain(SECRET.split("").join(" "));
   });
 
+  it("redacts a secret from the before-state of a later write", async () => {
+    const { ref } = await sealSecretRef({ sub: session.sub, orgId: session.orgId }, "k", SECRET, config());
+    const out = await executeCode(session, `
+      await genesys.request({ method: "PATCH", path: "/api/v2/users/user-1", body: { title: { $secret: ${JSON.stringify(ref)} } } });
+      await genesys.request({ method: "PATCH", path: "/api/v2/users/user-1", body: { title: "plain" } });`, "write");
+    expect(out.beforeState).toHaveLength(2);
+    expect(out.beforeState[1]!.before).toEqual({ id: "user-1", title: "[secret]", version: 2 });
+    expect(JSON.stringify(out)).not.toContain(SECRET);
+  });
+
   it("keeps structured values intact while redacting", () => {
     expect(redactValue({ status: 200, body: { note: "key s3cr3t-value-123 here", n: 7 } }, [SECRET])).toEqual({
       status: 200,
