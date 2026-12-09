@@ -67,7 +67,7 @@ export type PageOptions = {
   status?: number;
   /** Origins a form on the page may post to, besides this server. */
   formAction?: readonly string[];
-  setCookie?: string;
+  setCookie?: string | string[];
   /** Load the copy-to-clipboard script for [data-copy] buttons. */
   copy?: boolean;
   /** The host shown in the header. */
@@ -96,7 +96,7 @@ export function renderPage(title: string, body: string, options: PageOptions = {
     "X-Content-Type-Options": "nosniff",
     "Referrer-Policy": "no-referrer",
   });
-  if (options.setCookie) headers.append("Set-Cookie", options.setCookie);
+  for (const c of typeof options.setCookie === "string" ? [options.setCookie] : (options.setCookie ?? [])) headers.append("Set-Cookie", c);
   const host = options.host ? `<span class="host">${escapeHtml(options.host)}</span>` : "";
   const html =
     `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">` +

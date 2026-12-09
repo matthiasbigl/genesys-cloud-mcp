@@ -38,11 +38,18 @@ return body.entities.filter((q) => q.memberCount === 0).map((q) => q.name);
 | `describe` | Gives an operation's parameters, body and response schema |
 | `execute` | Runs code that may call only read-only operations |
 | `execute_write` | Runs code that may also change data. Marked destructive, so clients can ask you first. Off with `ENABLE_WRITES=false` |
+| `orgs` | The orgs you can work in: your home org and every customer org that trusts it |
 | `whoami` | The org, region and person this connection acts as |
 | `request_secret` | Gives you a link to type a secret (e.g. a CRM API key) that the agent never sees |
 | `inspect_secret_ref` | Shows a secret reference's name and expiry, never its value |
 
 Every result starts with the org it ran in, so you always see which customer it touched.
+
+### Partner orgs
+
+If customer orgs trust yours (Genesys *authorized organizations*), one connection reaches all of them. When you connect, the server signs you in to your home org and then, through one quick Genesys redirect each, to every org that trusts you; you log in once. Then just say *"let's work in BAWAG"*: the agent passes `org` on each call (`execute`, `execute_write`, `whoami`, the secret tools), and without it, calls go to your home org. In a customer org you act with the roles that org granted your partner org.
+
+The orgs are collected at sign-in, up to 20. When a customer authorizes your org later, reconnect to pick it up. A customer org needs no entry in `ALLOWED_ORG_IDS`: trusting your allowed home org is enough. `TRUSTED_ORGS=off` turns this off.
 
 ## Setup
 
@@ -81,6 +88,7 @@ One client serves every org in its region: you pick the org at sign-in. A custom
 | `GENESYS_CLIENT_ID__<REGION>`, `GENESYS_CLIENT_SECRET__<REGION>` | none | A client for another region, e.g. `__MYPURECLOUD_COM`, `__MYPURECLOUD_IE`, `__USW2_PURE_CLOUD`. Each adds that region to the sign-in page |
 | `ALLOWED_REGIONS` | all with a client | Limits the sign-in page to these region ids |
 | `ENABLE_WRITES` | `true` | `false` removes `execute_write` |
+| `TRUSTED_ORGS` | on | `off` signs in to the home org only, without the orgs that trust it |
 | `SECRET_TTL_SECONDS` | `86400` | How long a secret reference works (60 to 2,592,000) |
 | `SEAL_KEY` | derived from the client secret | Your own sealing key (32+ random bytes, base64url). Set one to rotate it apart from the client secret |
 | `SEAL_KEY_PREVIOUS` | none | The old key while you rotate `SEAL_KEY` |

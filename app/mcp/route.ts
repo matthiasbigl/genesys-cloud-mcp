@@ -9,9 +9,11 @@ export const dynamic = "force-dynamic";
 export const maxDuration = 60;
 
 const INSTRUCTIONS =
-  "Genesys Cloud Platform API for the signed-in person in one org. Find operations with search, read their inputs with describe, " +
+  "Genesys Cloud Platform API for the signed-in person, in their home org or any org that trusts it. Find operations with search, read their inputs with describe, " +
   "then call them in code with execute (read-only) or execute_write (changes data; tell the person what will change first). " +
-  "Call whoami if unsure which org you are acting in.";
+  "Every tool that acts takes org: the name or id of a customer org that trusts the person's home org, from the orgs tool; " +
+  "without it, calls go to the home org. When the person says to work in an org, pass that org on every call until they say otherwise. " +
+  "Each result starts with the org it ran in. Call whoami if unsure which org you are acting in.";
 
 const mcp = createMcpHandler(registerTools, {
   serverInfo: { name: "genesys-cloud-mcp", version: "0.1.0" },

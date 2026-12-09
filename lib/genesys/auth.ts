@@ -116,6 +116,38 @@ export async function fetchIdentity(region: Region, accessToken: string): Promis
   };
 }
 
+/** Max orgs that trust the home org collected at one sign-in; each costs a redirect and a token in the session. */
+export const MAX_TRUSTED_ORGS = 20;
+
+export type OrgRef = { id: string; name: string };
+
+/** The orgs that trust this person (Genesys authorized organizations), enabled ones only, home org left out. */
+export async function fetchTrustedOrgs(region: Region, accessToken: string, homeOrgId: string): Promise<OrgRef[]> {
+  const me = await apiGet(region, accessToken, "/api/v2/users/me?expand=trustors");
+  const list = Array.isArray(me?.trustors) ? (me.trustors as unknown[]) : [];
+  const seen = new Set<string>([homeOrgId]);
+  const out: OrgRef[] = [];
+  for (const t of list) {
+    if (!t || typeof t !== "object") continue;
+    const entry = t as Record<string, unknown>;
+    if (entry.enabled === false) continue;
+    const org = (entry.organization && typeof entry.organization === "object" ? entry.organization : {}) as Record<string, unknown>;
+    const id = isNonEmptyString(org.id, 128) ? org.id : isNonEmptyString(entry.id, 128) ? entry.id : null;
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    out.push({ id, name: typeof org.name === "string" ? org.name.slice(0, 200) : id });
+    if (out.length === MAX_TRUSTED_ORGS) break;
+  }
+  return out;
+}
+
+/** The org a token acts in. Enough for a trusted org, where the person is a trustee rather than a member. */
+export async function fetchOrg(region: Region, accessToken: string): Promise<OrgRef | null> {
+  const org = await apiGet(region, accessToken, "/api/v2/organizations/me");
+  if (!org || !isNonEmptyString(org.id, 128)) return null;
+  return { id: org.id, name: typeof org.name === "string" ? org.name.slice(0, 200) : org.id };
+}
+
 /** Best effort: never throws, never reports why. */
 export async function revokeToken(region: Region, accessToken: string): Promise<void> {
   try {

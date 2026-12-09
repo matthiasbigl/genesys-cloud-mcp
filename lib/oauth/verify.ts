@@ -1,6 +1,6 @@
 import { config, isAllowedIdentity, type Config } from "@/lib/config";
 import { unseal } from "@/lib/seal";
-import type { AccessClaims, Identity, RefreshClaims } from "@/lib/session";
+import type { AccessClaims, Identity, RefreshClaims, TrustedOrgAccess, TrustedOrgRefresh } from "@/lib/session";
 
 const IDENTITY_FIELDS = ["sub", "email", "orgId", "orgName", "region", "clientId"] as const;
 
@@ -21,12 +21,30 @@ export function identityStillAllowed(cfg: Config, identity: Identity): boolean {
   return isAllowedIdentity(cfg, identity.email, identity.orgId) && cfg.regions.some((r) => r.id === identity.region);
 }
 
+const MAX_ORGS_IN_TOKEN = 32;
+
+/** The trusted-org list of a token; null when it is malformed, so the whole token is refused. */
+function pickOrgs<K extends "gat" | "grt">(value: unknown, key: K): ({ id: string; name: string } & Record<K, string>)[] | null {
+  if (value === undefined) return [];
+  if (!Array.isArray(value) || value.length > MAX_ORGS_IN_TOKEN) return null;
+  const out: ({ id: string; name: string } & Record<K, string>)[] = [];
+  for (const o of value) {
+    if (!o || typeof o !== "object") return null;
+    const r = o as Record<string, unknown>;
+    if (typeof r.id !== "string" || !r.id || typeof r.name !== "string" || typeof r[key] !== "string" || !r[key]) return null;
+    out.push({ id: r.id, name: r.name, [key]: r[key] } as { id: string; name: string } & Record<K, string>);
+  }
+  return out;
+}
+
 export async function readAccessToken(cfg: Config, token: string): Promise<AccessClaims | null> {
   const claims = await unseal<Record<string, unknown>>(cfg.sealKeys, "access", token);
   if (!claims || typeof claims.gat !== "string" || !claims.gat) return null;
   const identity = pickIdentity(claims);
   if (!identity || !identityStillAllowed(cfg, identity)) return null;
-  return { ...identity, gat: claims.gat };
+  const orgs: TrustedOrgAccess[] | null = pickOrgs(claims.orgs, "gat");
+  if (!orgs) return null;
+  return { ...identity, gat: claims.gat, ...(orgs.length ? { orgs } : {}) };
 }
 
 export async function readRefreshToken(cfg: Config, token: string): Promise<RefreshClaims | null> {
@@ -34,7 +52,9 @@ export async function readRefreshToken(cfg: Config, token: string): Promise<Refr
   if (!claims || typeof claims.grt !== "string" || !claims.grt || typeof claims.sat !== "number") return null;
   const identity = pickIdentity(claims);
   if (!identity || !identityStillAllowed(cfg, identity)) return null;
-  return { ...identity, grt: claims.grt, sat: claims.sat };
+  const orgs: TrustedOrgRefresh[] | null = pickOrgs(claims.orgs, "grt");
+  if (!orgs) return null;
+  return { ...identity, grt: claims.grt, sat: claims.sat, ...(orgs.length ? { orgs } : {}) };
 }
 
 /**

@@ -6,6 +6,7 @@ import { findRegion } from "@/lib/regions";
 import { inspectSecretRefTool, requestSecretTool } from "@/lib/secrets/tools";
 import type { AccessClaims } from "@/lib/session";
 import { executeCode, type ExecuteOutcome } from "./execute";
+import { actIn, orgChoices } from "./orgs";
 
 const MAX_TEXT = 24_000;
 
@@ -15,6 +16,32 @@ function session(ctx: Ctx): AccessClaims {
   const claims = ctx.http?.authInfo?.extra?.claims as AccessClaims | undefined;
   if (!claims) throw new Error("not signed in");
   return claims;
+}
+
+const ORG_FIELD = z
+  .string()
+  .max(200)
+  .optional()
+  .describe("Org to act in: a name or id from the orgs tool (e.g. 'BAWAG Group'). Leave out for your home org.");
+
+class OrgError extends Error {}
+
+/** The session for the org a call names, or an error result naming the orgs there are. */
+function sessionIn(ctx: Ctx, org: string | undefined): AccessClaims {
+  const picked = actIn(session(ctx), org);
+  if (!picked.ok) throw new OrgError(picked.error);
+  return picked.session;
+}
+
+function orgErrors<A>(fn: (args: A, ctx: Ctx) => Promise<ReturnType<typeof text>>) {
+  return async (args: A, ctx: Ctx) => {
+    try {
+      return await fn(args, ctx);
+    } catch (e) {
+      if (e instanceof OrgError) return text(e.message, true);
+      throw e;
+    }
+  };
 }
 
 function where(s: AccessClaims): string {
@@ -49,11 +76,28 @@ export function registerTools(server: McpServer): void {
     "whoami",
     {
       title: "Who and where am I",
-      description: "Shows which Genesys Cloud org, region and user this connection acts as.",
+      description: "Shows which Genesys Cloud org, region and user this connection acts as (in the org you name, or your home org).",
+      inputSchema: z.object({ org: ORG_FIELD }),
+      annotations: { readOnlyHint: true, openWorldHint: false },
+    },
+    orgErrors(async ({ org }: { org?: string }, ctx) => text(where(sessionIn(ctx, org)))),
+  );
+
+  server.registerTool(
+    "orgs",
+    {
+      title: "Orgs this connection can work in",
+      description:
+        "Lists the Genesys Cloud orgs you can act in: your home org and every org that trusts it (customer orgs that authorized your partner org). Pass one as org to execute, execute_write and the other tools; without org they act in your home org.",
       inputSchema: z.object({}),
       annotations: { readOnlyHint: true, openWorldHint: false },
     },
-    async (_args, ctx) => text(where(session(ctx))),
+    async (_args, ctx) => {
+      const choices = orgChoices(session(ctx));
+      const lines = choices.map((o) => `- ${o.name} (${o.id})${o.home ? " — home org, the default" : ""}`);
+      const tail = choices.length === 1 ? "\n\nNo other org trusts your home org, or none was collected at sign-in. Reconnect after a customer org authorizes yours." : "";
+      return text(`Orgs you can work in:\n${lines.join("\n")}${tail}`);
+    },
   );
 
   server.registerTool(
@@ -107,14 +151,14 @@ export function registerTools(server: McpServer): void {
     "execute",
     {
       title: "Run read-only code against Genesys Cloud",
-      description: `Run JavaScript in a sandbox against the signed-in org. Only operations that read data are allowed. ${CODE_HELP}`,
-      inputSchema: z.object({ code: z.string().min(1).max(50_000) }),
+      description: `Run JavaScript in a sandbox against one org: your home org, or the one you pass as org. Only operations that read data are allowed. ${CODE_HELP}`,
+      inputSchema: z.object({ code: z.string().min(1).max(50_000), org: ORG_FIELD }),
       annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: true },
     },
-    async ({ code }, ctx) => {
-      const s = session(ctx);
+    orgErrors(async ({ code, org }: { code: string; org?: string }, ctx) => {
+      const s = sessionIn(ctx, org);
       return renderOutcome(s, await executeCode(s, code, "read"));
-    },
+    }),
   );
 
   if (config().writesEnabled) {
@@ -123,13 +167,13 @@ export function registerTools(server: McpServer): void {
       {
         title: "Run code that may change data in Genesys Cloud",
         description: `Like execute, but operations that create, change or delete data are allowed. Acts with the person's full rights in the signed-in org: say what will change before calling. ${CODE_HELP}`,
-        inputSchema: z.object({ code: z.string().min(1).max(50_000) }),
+        inputSchema: z.object({ code: z.string().min(1).max(50_000), org: ORG_FIELD }),
         annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
       },
-      async ({ code }, ctx) => {
-        const s = session(ctx);
+      orgErrors(async ({ code, org }: { code: string; org?: string }, ctx) => {
+        const s = sessionIn(ctx, org);
         return renderOutcome(s, await executeCode(s, code, "write"));
-      },
+      }),
     );
   }
 
@@ -142,14 +186,15 @@ export function registerTools(server: McpServer): void {
       inputSchema: z.object({
         name: z.string().regex(/^[a-z0-9_-]{1,40}$/),
         description: z.string().max(300).optional(),
+        org: ORG_FIELD,
       }),
       annotations: { readOnlyHint: true, openWorldHint: false },
     },
-    async ({ name, description }, ctx) => {
-      const s = session(ctx);
+    orgErrors(async ({ name, description, org }: { name: string; description?: string; org?: string }, ctx) => {
+      const s = sessionIn(ctx, org);
       const result = await requestSecretTool(s, { name, description });
       return text(result.text);
-    },
+    }),
   );
 
   server.registerTool(
@@ -157,9 +202,9 @@ export function registerTools(server: McpServer): void {
     {
       title: "Check a secret ref",
       description: "Tells whether a pasted secret ref is valid for this person and org, its name and expiry. Never reveals the value.",
-      inputSchema: z.object({ ref: z.string().max(16_384) }),
+      inputSchema: z.object({ ref: z.string().max(16_384), org: ORG_FIELD }),
       annotations: { readOnlyHint: true, openWorldHint: false },
     },
-    async ({ ref }, ctx) => text((await inspectSecretRefTool(session(ctx), ref)).text),
+    orgErrors(async ({ ref, org }: { ref: string; org?: string }, ctx) => text((await inspectSecretRefTool(sessionIn(ctx, org), ref)).text)),
   );
 }
