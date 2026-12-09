@@ -142,8 +142,8 @@ function consentPage(cfg: Config, client: ClientRecord, redirectUri: string, sea
     `<dt>Returns to</dt><dd>${escapeHtml(describeRedirect(redirectUri))}</dd></dl>` +
     `<form method="post" action="/oauth/authorize">` +
     `<input type="hidden" name="state" value="${escapeHtml(sealedState)}">` +
-    `<label for="region">Region</label><select id="region" name="region">${options}</select>` +
-    `<p class="muted" style="margin-top:8px">Next you sign in to Genesys Cloud and pick the org.</p>` +
+    `<label for="region">Region</label><div class="select"><select id="region" name="region">${options}</select></div>` +
+    `<p class="muted hint">Next you sign in to Genesys Cloud and pick the org.</p>` +
     `<p class="note">Allow only if you started this connection yourself just now.</p>` +
     `<div class="actions"><button type="submit" name="action" value="deny">Deny</button>` +
     `<button type="submit" name="action" value="allow" class="primary">Allow and sign in</button></div></form>`;

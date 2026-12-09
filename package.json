@@ -9,6 +9,7 @@
   "scripts": {
     "dev": "next dev",
     "build": "next build",
+    "postbuild": "node -e \"require('node:fs').cpSync('public','.next/standalone/public',{recursive:true})\"",
     "start": "next start",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",

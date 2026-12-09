@@ -133,7 +133,7 @@ export async function handleEnterPost(req: Request, cfg: Config = config()): Pro
 <p>Copy this sealed reference and paste it into the chat with your assistant. It is encrypted: the assistant cannot read the value, and only this server can use it, for ${esc(t.email)} in this org, until ${esc(readableTime(sealed.expiresAt))}.</p>
 <textarea id="ref" readonly spellcheck="false" aria-label="Sealed secret reference">${esc(sealed.ref)}</textarea>
 <div class="actions"><button type="button" class="primary" data-copy="ref">Copy reference</button></div>
-<p class="muted" style="margin:12px 0 0">Once pasted, you can close this tab.</p>`,
+<p class="muted hint">Once pasted, you can close this tab.</p>`,
     { copy: true, cookie: cookie(name, "", 0) },
   );
 }

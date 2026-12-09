@@ -81,7 +81,7 @@ function setupPage(error: string, env: Env): Response {
   const origin = publicOrigin(env);
   const body =
     `<span class="status bad">Setup incomplete</span>` +
-    `<h1 style="margin-top:14px">Finish setting up this server</h1>` +
+    `<h1>Finish setting up this server</h1>` +
     checklist(steps(env, null)) +
     `<p class="error">${escapeHtml(error)}</p>` +
     (origin ? `<h2>Redirect URI for the Genesys OAuth client</h2>${copyRow("cb", `${origin}/oauth/callback`)}` : "") +
@@ -102,7 +102,7 @@ export function homePage(env: Env = process.env): Response {
   const noOrgYet = cfg.allowedOrgIds !== null && cfg.allowedOrgIds.size === 0;
   const body =
     (noOrgYet ? `<span class="status warn">One step left</span>` : `<span class="status">Ready</span>`) +
-    `<h1 style="margin-top:14px">Your agent, working in Genesys Cloud as you</h1>` +
+    `<h1>Your agent, working in Genesys Cloud as you</h1>` +
     `<p class="lede">The agent searches the Genesys Cloud Platform API and runs short programs against it in a sandbox. ` +
     `You sign in with your own Genesys login, so it can do what you can do in the org you pick, and nothing more. Nothing is installed in your orgs.</p>` +
     `<h2>Connector URL</h2>${copyRow("mcp-url", `${cfg.publicUrl}/mcp`)}` +
