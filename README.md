@@ -8,7 +8,7 @@
 [![Deploy with Vercel](https://vercel.com/button)](https://vercel.com/new/clone?repository-url=https%3A%2F%2Fgithub.com%2Fmatthiasbigl%2Fgenesys-cloud-mcp&env=GENESYS_CLIENT_ID,GENESYS_CLIENT_SECRET,ALLOWED_EMAILS&envDescription=The%20Genesys%20OAuth%20client%20and%20who%20may%20sign%20in&envLink=https%3A%2F%2Fgithub.com%2Fmatthiasbigl%2Fgenesys-cloud-mcp%23setup&project-name=genesys-cloud-mcp)
 
 <p>
-  <img src="docs/screenshots/home.png" width="32%" alt="Landing page with the connector URL">
+  <img src="docs/screenshots/home.png" width="32%" alt="Landing page with the connector URL and the setup checklist">
   <img src="docs/screenshots/consent.png" width="32%" alt="Consent page: pick the region, then sign in to Genesys">
   <img src="docs/screenshots/secret.png" width="32%" alt="Secret entry page: the agent never sees the value">
 </p>
