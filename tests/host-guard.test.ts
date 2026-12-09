@@ -23,6 +23,6 @@ describe("host guard", () => {
   });
 
   it("lets the setup page through while the configuration is incomplete", () => {
-    expect(guardHost(at("anything.vercel.app"), { ...env, ALLOWED_ORG_IDS: "" })).toBeNull();
+    expect(guardHost(at("anything.vercel.app"), { ...env, ALLOWED_EMAILS: "" })).toBeNull();
   });
 });

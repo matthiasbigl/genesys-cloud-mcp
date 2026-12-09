@@ -236,7 +236,7 @@ export function handleCallback(request: Request): Promise<Response> {
         "Not allowed",
         `<h1>Not allowed</h1><p class="error">This Genesys Cloud login may not use this server.</p>` +
           `<dl><dt>Org</dt><dd>${escapeHtml(who.orgName)}<br><code>${escapeHtml(who.orgId)}</code></dd></dl>` +
-          `<p class="muted">If this is you and your org, the owner of this server adds your email to <code>ALLOWED_EMAILS</code> and this org id to <code>ALLOWED_ORG_IDS</code>. Your Genesys session for this app has been signed out; you can close this window.</p>`,
+          `<p class="muted">If this is your org, add this id to <code>ALLOWED_ORG_IDS</code>: paste it into <code>npm run setup</code>, or set it in Vercel and redeploy. Then connect again. Your Genesys session for this app has been signed out; you can close this window.</p>`,
         { status: 403, setCookie: CLEAR_CSRF_COOKIE },
       );
     }

@@ -28,7 +28,6 @@ describe("config", () => {
     ["a client id without its secret", { GENESYS_CLIENT_ID__MYPURECLOUD_COM: "us-id" }],
     ["an allowed region without a client", { ALLOWED_REGIONS: "mypurecloud.de,mypurecloud.com" }],
     ["an unknown region", { ALLOWED_REGIONS: "example.org" }],
-    ["no org allowlist", { ALLOWED_ORG_IDS: "" }],
     ["no email allowlist", { ALLOWED_EMAILS: " " }],
     ["a short seal key", { SEAL_KEY: "c2hvcnQ" }],
     ["plain http in production", { PUBLIC_URL: "http://gc.example.com" }],
@@ -47,6 +46,21 @@ describe("config", () => {
     const cfg = loadConfig({ ...base, ALLOWED_EMAILS: "kim@example.com" });
     expect(isAllowedIdentity(cfg, "KIM@Example.com", "org-1")).toBe(true);
     expect(isAllowedIdentity(cfg, "\u212Aim@example.com", "org-1")).toBe(false);
+  });
+
+  it("lets no org in while ALLOWED_ORG_IDS is empty", () => {
+    const cfg = loadConfig({ ...base, ALLOWED_ORG_IDS: "" });
+    expect(cfg.allowedOrgIds?.size).toBe(0);
+    expect(isAllowedIdentity(cfg, "me@example.com", "org-1")).toBe(false);
+  });
+
+  it("derives the sealing key from the client secret when SEAL_KEY is not set", () => {
+    const { SEAL_KEY: _k, ...rest } = base;
+    const a = loadConfig(rest).sealKeys[0]!;
+    expect(a.length).toBe(32);
+    expect(loadConfig(rest).sealKeys[0]).toEqual(a);
+    expect(loadConfig({ ...rest, GENESYS_CLIENT_SECRET: "other" }).sealKeys[0]).not.toEqual(a);
+    expect(loadConfig(base).sealKeys[0]).not.toEqual(a);
   });
 
   it("reads ALLOWED_ORG_IDS=* as any org", () => {

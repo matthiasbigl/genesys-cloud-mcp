@@ -1,3 +1,4 @@
+import { hkdfSync } from "node:crypto";
 import { REGIONS, findRegion, type Region } from "./regions";
 
 export type Config = {
@@ -48,6 +49,10 @@ function list(value: string | undefined): string[] {
   return (value ?? "").split(/[,\s]+/).map((v) => v.trim()).filter(Boolean);
 }
 
+function deriveSealKey(clientSecret: string): Uint8Array {
+  return new Uint8Array(hkdfSync("sha256", clientSecret, "genesys-cloud-mcp", "seal-key v1", 32));
+}
+
 function decodeKey(name: string, value: string): Uint8Array {
   const bytes = Buffer.from(value, "base64url");
   if (bytes.length < 32) throw new ConfigError(`${name} must be at least 32 random bytes, base64url encoded`);
@@ -77,12 +82,8 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
   const allowedEmails = new Set(list(env.ALLOWED_EMAILS).map((e) => e.toLowerCase()));
   if (allowedEmails.size === 0) throw new ConfigError("ALLOWED_EMAILS is empty: nobody could sign in");
 
+  // Empty is valid: no org may sign in yet. The first sign-in shows the org id to add.
   const orgIds = list(env.ALLOWED_ORG_IDS);
-  if (orgIds.length === 0) {
-    throw new ConfigError(
-      "ALLOWED_ORG_IDS is empty. List the Genesys org ids you work in: an admin of any other org could create a user with your email.",
-    );
-  }
   const defaultRegion = findRegion(env.DEFAULT_REGION?.trim() || "mypurecloud.de");
   if (!defaultRegion) throw new ConfigError("DEFAULT_REGION is not a known Genesys Cloud region");
 
@@ -106,7 +107,13 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
   const regions = REGIONS.filter((r) => genesysClients.has(r.id) && (regionIds.length === 0 || regionIds.includes(r.id)));
   if (!regions.includes(defaultRegion)) throw new ConfigError("DEFAULT_REGION must be one of ALLOWED_REGIONS");
 
-  const sealKeys = [decodeKey("SEAL_KEY", required("SEAL_KEY"))];
+  // Without SEAL_KEY the sealing key is derived from the default region's client secret:
+  // one secret fewer to set, and rotating that secret signs everyone out.
+  const sealKeys = [
+    env.SEAL_KEY?.trim()
+      ? decodeKey("SEAL_KEY", env.SEAL_KEY.trim())
+      : deriveSealKey(genesysClients.get(defaultRegion.id)!.secret),
+  ];
   if (env.SEAL_KEY_PREVIOUS?.trim()) sealKeys.push(decodeKey("SEAL_KEY_PREVIOUS", env.SEAL_KEY_PREVIOUS.trim()));
 
   const redirects = list(env.ALLOWED_REDIRECT_URIS);

@@ -12,7 +12,8 @@
     "start": "next start",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
-    "catalog": "node --experimental-strip-types scripts/build-catalog.ts"
+    "catalog": "node --experimental-strip-types scripts/build-catalog.ts",
+    "setup": "node --experimental-strip-types --no-warnings scripts/setup.ts"
   },
   "dependencies": {
     "@modelcontextprotocol/server": "2.5.0",
