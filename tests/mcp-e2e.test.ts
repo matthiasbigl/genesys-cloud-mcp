@@ -60,7 +60,7 @@ describe("/mcp end to end", () => {
     const r = await rpc("tools/list", {});
     const tools = r.body.result.tools as { name: string; annotations?: { readOnlyHint?: boolean; destructiveHint?: boolean } }[];
     const byName = Object.fromEntries(tools.map((t) => [t.name, t]));
-    expect(Object.keys(byName).sort()).toEqual(["describe", "execute", "execute_write", "inspect_secret_ref", "request_secret", "search", "whoami"]);
+    expect(Object.keys(byName).sort()).toEqual(["describe", "execute", "execute_write", "inspect_secret_ref", "orgs", "request_secret", "search", "whoami"]);
     expect(byName.execute!.annotations?.readOnlyHint).toBe(true);
     expect(byName.execute_write!.annotations?.destructiveHint).toBe(true);
   });

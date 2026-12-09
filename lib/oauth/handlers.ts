@@ -1,5 +1,5 @@
 import { config, isAllowedIdentity, type Config } from "@/lib/config";
-import { exchangeCode, fetchIdentity, genesysClient, refreshTokens, revokeToken } from "@/lib/genesys/auth";
+import { exchangeCode, fetchIdentity, fetchOrg, fetchTrustedOrgs, genesysClient, refreshTokens, revokeToken, type OrgRef } from "@/lib/genesys/auth";
 import type { Region } from "@/lib/regions";
 import { seal, unseal } from "@/lib/seal";
 import type { AccessClaims, Identity, RefreshClaims } from "@/lib/session";
@@ -43,6 +43,11 @@ type Pending = {
 };
 type ConsentState = Pending & { stage: "consent" };
 type LoginState = Pending & { stage: "login"; region: string };
+/** Collecting tokens for the orgs that trust the home org, one Genesys redirect each: todo[at] is the one being signed in to. */
+type ChainState = Pending & { stage: "chain"; region: string; todo: OrgRef[]; at: number };
+
+/** A Genesys token for one org, as it travels to the token endpoint. */
+type Grant = { id: string; name: string; gat: string; gatExp: number; grt: string | null };
 
 type CodeClaims = Identity & {
   gat: string;
@@ -50,7 +55,11 @@ type CodeClaims = Identity & {
   grt: string | null;
   redirect_uri: string;
   code_challenge: string;
+  orgs?: Grant[];
 };
+
+/** A trusted org's token must outlive this, or it is left out instead of shortening the whole session. */
+const TRUSTED_MIN_LIFETIME_SECONDS = 600;
 
 function guard(handler: (cfg: Config) => Promise<Response>, onError: () => Response): Promise<Response> {
   let cfg: Config;
@@ -64,7 +73,7 @@ function guard(handler: (cfg: Config) => Promise<Response>, onError: () => Respo
 
 const pageFailure = () => errorPage("Something went wrong on the server.", 500);
 
-function clientRedirect(cfg: Config, p: Pending, params: Record<string, string | null>, setCookie?: string, status: 302 | 303 = 302): Response {
+function clientRedirect(cfg: Config, p: Pending, params: Record<string, string | null>, setCookie?: string | string[], status: 302 | 303 = 302): Response {
   return redirect(withParams(p.redirect_uri, { ...params, state: p.cs, iss: cfg.publicUrl }), status, setCookie);
 }
 
@@ -80,10 +89,10 @@ function pendingOf(claims: Record<string, unknown>): Pending | null {
 }
 
 /** Unseals a state blob and checks it belongs to this browser through the CSRF cookie. */
-async function readBoundState(cfg: Config, request: Request, sealed: string | undefined, stage: "consent" | "login") {
+async function readBoundState(cfg: Config, request: Request, sealed: string | undefined, stages: readonly string[]) {
   if (!sealed) return null;
   const claims = await unseal<Record<string, unknown>>(cfg.sealKeys, "state", sealed);
-  if (!claims || claims.stage !== stage) return null;
+  if (!claims || typeof claims.stage !== "string" || !stages.includes(claims.stage)) return null;
   const pending = pendingOf(claims);
   if (!pending) return null;
   const cookie = readCookie(request, CSRF_COOKIE);
@@ -188,7 +197,7 @@ export function handleAuthorizePost(request: Request): Promise<Response> {
     const form = await readForm(request);
     const params = form && singleParams(form, ["state", "action", "region"] as const);
     if (!params) return errorPage("The form was not valid.");
-    const bound = await readBoundState(cfg, request, params.state, "consent");
+    const bound = await readBoundState(cfg, request, params.state, ["consent"]);
     if (!bound) return errorPage("This sign-in page expired or was opened in another browser. Start again from your app.", 400);
     const { pending } = bound;
 
@@ -199,13 +208,125 @@ export function handleAuthorizePost(request: Request): Promise<Response> {
 
     const login: LoginState = { ...pending, stage: "login", region: region.id };
     const sealed = await seal(cfg.sealKeys, "state", login, STATE_TTL_SECONDS);
-    const target = new URL(`https://${region.loginHost}/oauth/authorize`);
-    target.searchParams.set("response_type", "code");
-    target.searchParams.set("client_id", genesysClient(cfg, region).id);
-    target.searchParams.set("redirect_uri", `${cfg.publicUrl}/oauth/callback`);
-    target.searchParams.set("state", sealed);
-    return redirect(target.href, 303, csrfCookie(pending.nonce, STATE_TTL_SECONDS));
+    return redirect(genesysAuthorizeUrl(cfg, region, sealed), 303, csrfCookie(pending.nonce, STATE_TTL_SECONDS));
   }, pageFailure);
+}
+
+/** The Genesys login. With targetOrgId, Genesys skips its org picker and signs the person in to that authorized org. */
+function genesysAuthorizeUrl(cfg: Config, region: Region, sealedState: string, targetOrgId?: string): string {
+  const target = new URL(`https://${region.loginHost}/oauth/authorize`);
+  target.searchParams.set("response_type", "code");
+  target.searchParams.set("client_id", genesysClient(cfg, region).id);
+  target.searchParams.set("redirect_uri", `${cfg.publicUrl}/oauth/callback`);
+  target.searchParams.set("state", sealedState);
+  if (targetOrgId) target.searchParams.set("target", targetOrgId);
+  return target.href;
+}
+
+// ---- Trusted orgs: one Genesys redirect each, tokens kept in sealed cookies ----
+
+const grantCookieName = (i: number) => `__Host-gcm_g${i}`;
+const clearGrantCookie = (i: number) => `${grantCookieName(i)}=; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=0`;
+
+type HomeWho = { sub: string; email: string };
+
+async function grantCookie(cfg: Config, nonce: string, i: number, grant: Grant, who?: HomeWho): Promise<string> {
+  const sealed = await seal(cfg.sealKeys, "grant", { nonce, i, ...grant, ...(who ?? {}) }, STATE_TTL_SECONDS);
+  return `${grantCookieName(i)}=${sealed}; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=${STATE_TTL_SECONDS}`;
+}
+
+function grantOf(claims: Record<string, unknown>): Grant | null {
+  const { id, name, gat, gatExp, grt } = claims;
+  if (typeof id !== "string" || !id || typeof name !== "string" || typeof gat !== "string" || !gat || typeof gatExp !== "number") return null;
+  if (grt !== null && typeof grt !== "string") return null;
+  return { id, name, gat, gatExp, grt };
+}
+
+/** A grant cookie of this sign-in (bound to its nonce) at position i, with the home identity at position 0. */
+async function readGrantCookie(cfg: Config, request: Request, nonce: string, i: number): Promise<{ grant: Grant; who?: HomeWho } | null> {
+  const raw = readCookie(request, grantCookieName(i));
+  if (!raw) return null;
+  const claims = await unseal<Record<string, unknown>>(cfg.sealKeys, "grant", raw);
+  if (!claims || claims.i !== i || typeof claims.nonce !== "string" || !safeEqual(claims.nonce, nonce)) return null;
+  const grant = grantOf(claims);
+  if (!grant) return null;
+  const who = typeof claims.sub === "string" && typeof claims.email === "string" ? { sub: claims.sub, email: claims.email } : undefined;
+  return { grant, who };
+}
+
+async function nextTrustedOrg(cfg: Config, p: Pending, region: Region, todo: OrgRef[], at: number, cookies: string[]): Promise<Response> {
+  const chain: ChainState = { ...p, stage: "chain", region: region.id, todo, at };
+  const sealed = await seal(cfg.sealKeys, "state", chain, STATE_TTL_SECONDS);
+  return redirect(genesysAuthorizeUrl(cfg, region, sealed, todo[at]!.id), 302, [...cookies, csrfCookie(p.nonce, STATE_TTL_SECONDS)]);
+}
+
+function todoOf(value: unknown): OrgRef[] | null {
+  if (!Array.isArray(value) || value.length === 0 || value.length > MAX_CHAIN) return null;
+  const out: OrgRef[] = [];
+  for (const o of value) {
+    if (!o || typeof o !== "object") return null;
+    const { id, name } = o as Record<string, unknown>;
+    if (typeof id !== "string" || !id || typeof name !== "string") return null;
+    out.push({ id, name });
+  }
+  return out;
+}
+const MAX_CHAIN = 32;
+
+/** Back from signing in to one trusted org: keep its token if it is the org asked for, then go on to the next or finish. */
+async function continueChain(cfg: Config, request: Request, p: Pending, region: Region, claims: Record<string, unknown>, params: { code?: string; error?: string }): Promise<Response> {
+  const todo = todoOf(claims.todo);
+  const at = claims.at;
+  if (!todo || typeof at !== "number" || !Number.isInteger(at) || at < 0 || at >= todo.length) {
+    return errorPage("This sign-in expired or was started in another browser. Start again from your app.", 400, CLEAR_CSRF_COOKIE);
+  }
+  const fresh: { i: number; grant: Grant; cookie: string }[] = [];
+  if (params.error === undefined && params.code && params.code.length <= 4096) {
+    const tokens = await exchangeCode(cfg, region, params.code);
+    if (tokens) {
+      const org = await fetchOrg(region, tokens.accessToken);
+      const expected = todo[at]!;
+      if (org && org.id === expected.id) {
+        const grant: Grant = { id: org.id, name: org.name || expected.name, gat: tokens.accessToken, gatExp: tokens.expiresAt, grt: tokens.refreshToken ?? null };
+        fresh.push({ i: at + 1, grant, cookie: await grantCookie(cfg, p.nonce, at + 1, grant) });
+      } else {
+        await revokeToken(region, tokens.accessToken);
+      }
+    }
+  }
+  if (at + 1 < todo.length) return nextTrustedOrg(cfg, p, region, todo, at + 1, fresh.map((f) => f.cookie));
+
+  const clears = [CLEAR_CSRF_COOKIE, ...todo.map((_, i) => clearGrantCookie(i)), clearGrantCookie(todo.length)];
+  const home = await readGrantCookie(cfg, request, p.nonce, 0);
+  if (!home?.who || !isAllowedIdentity(cfg, home.who.email, home.grant.id)) {
+    return errorPage("This sign-in expired or was started in another browser. Start again from your app.", 400, clears);
+  }
+  const orgs: Grant[] = [];
+  for (let i = 1; i <= at; i += 1) {
+    const g = await readGrantCookie(cfg, request, p.nonce, i);
+    if (g) orgs.push(g.grant);
+  }
+  orgs.push(...fresh.map((f) => f.grant));
+  return finishSignIn(cfg, p, region, home.who, home.grant, orgs, clears);
+}
+
+async function finishSignIn(cfg: Config, p: Pending, region: Region, who: HomeWho, home: Grant, orgs: Grant[], cookies: string[]): Promise<Response> {
+  const code: CodeClaims = {
+    sub: who.sub,
+    email: who.email,
+    orgId: home.id,
+    orgName: home.name,
+    region: region.id,
+    clientId: p.cid,
+    gat: home.gat,
+    gatExp: home.gatExp,
+    grt: home.grt,
+    redirect_uri: p.redirect_uri,
+    code_challenge: p.code_challenge,
+    ...(orgs.length ? { orgs } : {}),
+  };
+  const sealedCode = await seal(cfg.sealKeys, "code", code, CODE_TTL_SECONDS);
+  return clientRedirect(cfg, p, { code: sealedCode }, cookies);
 }
 
 // ---- GET /oauth/callback -----------------------------------------------------
@@ -214,11 +335,12 @@ export function handleCallback(request: Request): Promise<Response> {
   return guard(async (cfg) => {
     const params = singleParams(new URL(request.url).searchParams, ["code", "state", "error"] as const);
     if (!params) return errorPage("The sign-in response was not valid.", 400, CLEAR_CSRF_COOKIE);
-    const bound = await readBoundState(cfg, request, params.state, "login");
+    const bound = await readBoundState(cfg, request, params.state, ["login", "chain"]);
     if (!bound) return errorPage("This sign-in expired or was started in another browser. Start again from your app.", 400, CLEAR_CSRF_COOKIE);
     const { pending, claims } = bound;
     const region = findRegion(cfg, claims.region);
     if (!region) return errorPage("That region is not available on this server.", 400, CLEAR_CSRF_COOKIE);
+    if (claims.stage === "chain") return continueChain(cfg, request, pending, region, claims, params);
 
     if (params.error !== undefined || !params.code) return clientRedirect(cfg, pending, { error: "access_denied" }, CLEAR_CSRF_COOKIE);
     if (params.code.length > 4096) return clientRedirect(cfg, pending, { error: "access_denied" }, CLEAR_CSRF_COOKIE);
@@ -241,21 +363,12 @@ export function handleCallback(request: Request): Promise<Response> {
       );
     }
 
-    const code: CodeClaims = {
-      sub: who.userId,
-      email: who.email,
-      orgId: who.orgId,
-      orgName: who.orgName,
-      region: region.id,
-      clientId: pending.cid,
-      gat: tokens.accessToken,
-      gatExp: tokens.expiresAt,
-      grt: tokens.refreshToken ?? null,
-      redirect_uri: pending.redirect_uri,
-      code_challenge: pending.code_challenge,
-    };
-    const sealedCode = await seal(cfg.sealKeys, "code", code, CODE_TTL_SECONDS);
-    return clientRedirect(cfg, pending, { code: sealedCode }, CLEAR_CSRF_COOKIE);
+    const home: Grant = { id: who.orgId, name: who.orgName, gat: tokens.accessToken, gatExp: tokens.expiresAt, grt: tokens.refreshToken ?? null };
+    const homeWho: HomeWho = { sub: who.userId, email: who.email };
+    const trusted = cfg.trustedOrgs ? await fetchTrustedOrgs(region, tokens.accessToken, who.orgId) : [];
+    if (!trusted.length) return finishSignIn(cfg, pending, region, homeWho, home, [], [CLEAR_CSRF_COOKIE]);
+    const cookie = await grantCookie(cfg, pending.nonce, 0, home, homeWho);
+    return nextTrustedOrg(cfg, pending, region, trusted, 0, [cookie]);
   }, () => errorPage("Something went wrong on the server.", 500, CLEAR_CSRF_COOKIE));
 }
 
@@ -265,19 +378,21 @@ function tokenError(error: string, description: string, status = 400): Response 
   return oauthError(error, description, status, CORS);
 }
 
-async function issueTokens(cfg: Config, identity: Identity, gat: string, gatExp: number, grt: string | null, sat: number): Promise<Response> {
+async function issueTokens(cfg: Config, identity: Identity, gat: string, gatExp: number, grt: string | null, sat: number, trusted: Grant[] = []): Promise<Response> {
   const now = Math.floor(Date.now() / 1000);
   const sessionLeft = sat + SESSION_MAX_SECONDS - now;
-  const expiresIn = Math.min(ACCESS_TTL_MAX_SECONDS, gatExp - now - 60, sessionLeft);
+  const orgs = trusted.filter((o) => o.gatExp - now - 60 >= TRUSTED_MIN_LIFETIME_SECONDS);
+  const expiresIn = Math.min(ACCESS_TTL_MAX_SECONDS, gatExp - now - 60, sessionLeft, ...orgs.map((o) => o.gatExp - now - 60));
   if (expiresIn < 60) return tokenError("invalid_grant", "The sign-in has expired. Sign in again.");
-  const access: AccessClaims = { ...identity, gat };
+  const access: AccessClaims = { ...identity, gat, ...(orgs.length ? { orgs: orgs.map(({ id, name, gat }) => ({ id, name, gat })) } : {}) };
   const body: Record<string, unknown> = {
     access_token: await seal(cfg.sealKeys, "access", access, expiresIn),
     token_type: "Bearer",
     expires_in: expiresIn,
   };
   if (grt && sessionLeft > ACCESS_TTL_MAX_SECONDS) {
-    const refresh: RefreshClaims = { ...identity, grt, sat };
+    const refreshable = orgs.flatMap(({ id, name, grt }) => (grt ? [{ id, name, grt }] : []));
+    const refresh: RefreshClaims = { ...identity, grt, sat, ...(refreshable.length ? { orgs: refreshable } : {}) };
     body.refresh_token = await seal(cfg.sealKeys, "refresh", refresh, sessionLeft);
   }
   return json(body, 200, CORS);
@@ -303,6 +418,8 @@ async function authorizationCodeGrant(cfg: Config, form: URLSearchParams): Promi
   if (typeof gat !== "string" || typeof gatExp !== "number" || (grt !== null && typeof grt !== "string")) {
     return tokenError("invalid_grant", "The authorization code is not valid.");
   }
+  const trusted = claims.orgs === undefined ? [] : Array.isArray(claims.orgs) ? claims.orgs.map((o) => (o && typeof o === "object" ? grantOf(o as Record<string, unknown>) : null)) : [null];
+  if (trusted.some((o) => o === null)) return tokenError("invalid_grant", "The authorization code is not valid.");
   if (typeof redirect_uri !== "string" || typeof code_challenge !== "string") return tokenError("invalid_grant", "The authorization code is not valid.");
   if (!safeEqual(clientRef(p.client_id), identity.clientId)) return tokenError("invalid_grant", "The authorization code is not valid.");
   if (p.redirect_uri !== redirect_uri) return tokenError("invalid_grant", "The authorization code is not valid.");
@@ -311,7 +428,7 @@ async function authorizationCodeGrant(cfg: Config, form: URLSearchParams): Promi
   if (!identityStillAllowed(cfg, identity)) return tokenError("invalid_grant", "The authorization code is not valid.");
   if (!consumeOnce(`code:${sha256(p.code)}`, exp)) return tokenError("invalid_grant", "The authorization code is not valid.");
 
-  return issueTokens(cfg, identity, gat, gatExp, grt, Math.floor(Date.now() / 1000));
+  return issueTokens(cfg, identity, gat, gatExp, grt, Math.floor(Date.now() / 1000), trusted as Grant[]);
 }
 
 async function refreshTokenGrant(cfg: Config, form: URLSearchParams): Promise<Response> {
@@ -334,9 +451,23 @@ async function refreshTokenGrant(cfg: Config, form: URLSearchParams): Promise<Re
     await revokeToken(region, tokens.accessToken);
     return tokenError("invalid_grant", "The refresh token is not valid.");
   }
-  const { grt: _old, sat, ...rest } = claims;
+  const trusted = (
+    await Promise.all(
+      (claims.orgs ?? []).map(async (o): Promise<Grant | null> => {
+        const t = await refreshTokens(cfg, region, o.grt);
+        if (!t) return null;
+        const org = await fetchOrg(region, t.accessToken);
+        if (!org || org.id !== o.id) {
+          await revokeToken(region, t.accessToken);
+          return null;
+        }
+        return { id: o.id, name: org.name || o.name, gat: t.accessToken, gatExp: t.expiresAt, grt: t.refreshToken ?? null };
+      }),
+    )
+  ).filter((o): o is Grant => o !== null);
+  const { grt: _old, sat, orgs: _orgs, ...rest } = claims;
   const identity: Identity = { ...rest, email: who.email, orgName: who.orgName || claims.orgName };
-  return issueTokens(cfg, identity, tokens.accessToken, tokens.expiresAt, tokens.refreshToken ?? null, sat);
+  return issueTokens(cfg, identity, tokens.accessToken, tokens.expiresAt, tokens.refreshToken ?? null, sat, trusted);
 }
 
 export function handleToken(request: Request): Promise<Response> {

@@ -95,7 +95,7 @@ export function readCookie(request: Request, name: string): string | undefined {
   return found;
 }
 
-export type PageOptions = { status?: number; formAction?: readonly string[]; setCookie?: string };
+export type PageOptions = { status?: number; formAction?: readonly string[]; setCookie?: string | string[] };
 
 export function htmlPage(title: string, body: string, options: PageOptions = {}): Response {
   return renderPage(title, body, { ...options, host: publicHost() });
@@ -109,7 +109,7 @@ function publicHost(): string | undefined {
   }
 }
 
-export function errorPage(message: string, status = 400, setCookie?: string): Response {
+export function errorPage(message: string, status = 400, setCookie?: string | string[]): Response {
   return htmlPage(
     "Sign-in error",
     `<h1>Sign-in could not continue</h1><p class="error">${escapeHtml(message)}</p><p class="muted">Close this window and start the connection again from your app.</p>`,
@@ -117,9 +117,9 @@ export function errorPage(message: string, status = 400, setCookie?: string): Re
   );
 }
 
-export function redirect(location: string, status: 302 | 303 = 302, setCookie?: string): Response {
+export function redirect(location: string, status: 302 | 303 = 302, setCookie?: string | string[]): Response {
   const headers = new Headers({ Location: location, ...NO_STORE, "Referrer-Policy": "no-referrer" });
-  if (setCookie) headers.append("Set-Cookie", setCookie);
+  for (const c of typeof setCookie === "string" ? [setCookie] : (setCookie ?? [])) headers.append("Set-Cookie", c);
   return new Response(null, { status, headers });
 }
 

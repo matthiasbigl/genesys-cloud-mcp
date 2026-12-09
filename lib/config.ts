@@ -12,6 +12,8 @@ export type Config = {
   defaultRegion: Region;
   allowedRedirectUris: readonly string[];
   writesEnabled: boolean;
+  /** Collect tokens for the orgs that trust the person's home org at sign-in (TRUSTED_ORGS, default on). */
+  trustedOrgs: boolean;
   /** Lifetime of a sealed secret reference (SECRET_TTL_SECONDS). */
   secretTtlSeconds: number;
 };
@@ -128,6 +130,7 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
     defaultRegion,
     allowedRedirectUris: redirects.length ? redirects : DEFAULT_REDIRECTS,
     writesEnabled: (env.ENABLE_WRITES ?? "true").trim().toLowerCase() !== "false",
+    trustedOrgs: !/^(off|false|0|no)$/i.test((env.TRUSTED_ORGS ?? "").trim()),
     secretTtlSeconds: secretTtl(env.SECRET_TTL_SECONDS),
   };
 }

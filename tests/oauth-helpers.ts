@@ -23,6 +23,7 @@ export function setEnv(overrides: Record<string, string | undefined> = {}): void
     ALLOWED_REGIONS: undefined,
     DEFAULT_REGION: undefined,
     ALLOWED_REDIRECT_URIS: undefined,
+    TRUSTED_ORGS: undefined,
     ...overrides,
   };
   for (const [k, v] of Object.entries(env)) {
