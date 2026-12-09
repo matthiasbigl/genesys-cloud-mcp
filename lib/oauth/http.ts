@@ -1,3 +1,7 @@
+import { config } from "@/lib/config";
+import { escapeHtml, renderPage } from "@/lib/ui/page";
+
+export { escapeHtml };
 export const NO_STORE: Record<string, string> = { "Cache-Control": "no-store", Pragma: "no-cache" };
 
 export const CORS: Record<string, string> = {
@@ -68,9 +72,6 @@ export function singleParams<K extends string>(params: URLSearchParams, names: r
   return out;
 }
 
-export function escapeHtml(value: string): string {
-  return value.replace(/[&<>"'`]/g, (c) => `&#${c.charCodeAt(0)};`);
-}
 
 export const CSRF_COOKIE = "__Host-gcm_csrf";
 
@@ -94,34 +95,26 @@ export function readCookie(request: Request, name: string): string | undefined {
   return found;
 }
 
-const PAGE_STYLE =
-  "body{font-family:system-ui,sans-serif;background:#f6f8fa;color:#10223a;margin:0}" +
-  "main{max-width:520px;margin:56px auto;padding:24px;background:#fff;border:1px solid #d8dee4;border-radius:8px}" +
-  "h1{font-size:20px;margin-top:0}.big{font-size:18px;font-weight:600;word-break:break-all}" +
-  ".muted{color:#57606a;font-size:14px}label{display:block;margin:16px 0 6px;font-weight:600}" +
-  "select{width:100%;padding:8px;font-size:15px}.row{display:flex;gap:12px;margin-top:24px}" +
-  "button{flex:1;padding:10px;font-size:15px;border-radius:6px;border:1px solid #8c959f;background:#f6f8fa;cursor:pointer}" +
-  "button.primary{background:#1f6feb;color:#fff;border-color:#1f6feb}";
-
 export type PageOptions = { status?: number; formAction?: readonly string[]; setCookie?: string };
 
 export function htmlPage(title: string, body: string, options: PageOptions = {}): Response {
-  const formAction = ["'self'", ...(options.formAction ?? [])].join(" ");
-  const headers = new Headers({
-    "Content-Type": "text/html; charset=utf-8",
-    ...NO_STORE,
-    "Content-Security-Policy": `default-src 'none'; style-src 'unsafe-inline'; form-action ${formAction}; frame-ancestors 'none'; base-uri 'none'`,
-    "X-Frame-Options": "DENY",
-    "X-Content-Type-Options": "nosniff",
-    "Referrer-Policy": "no-referrer",
-  });
-  if (options.setCookie) headers.append("Set-Cookie", options.setCookie);
-  const html = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex"><title>${escapeHtml(title)}</title><style>${PAGE_STYLE}</style></head><body><main>${body}</main></body></html>`;
-  return new Response(html, { status: options.status ?? 200, headers });
+  return renderPage(title, body, { ...options, host: publicHost() });
+}
+
+function publicHost(): string | undefined {
+  try {
+    return new URL(config().publicUrl).host;
+  } catch {
+    return undefined;
+  }
 }
 
 export function errorPage(message: string, status = 400, setCookie?: string): Response {
-  return htmlPage("Sign-in error", `<h1>Sign-in could not continue</h1><p>${escapeHtml(message)}</p><p class="muted">Close this window and start the connection again from your app.</p>`, { status, setCookie });
+  return htmlPage(
+    "Sign-in error",
+    `<h1>Sign-in could not continue</h1><p class="error">${escapeHtml(message)}</p><p class="muted">Close this window and start the connection again from your app.</p>`,
+    { status, setCookie },
+  );
 }
 
 export function redirect(location: string, status: 302 | 303 = 302, setCookie?: string): Response {

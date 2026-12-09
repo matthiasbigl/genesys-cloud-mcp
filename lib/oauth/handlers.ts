@@ -122,18 +122,19 @@ function consentPage(cfg: Config, client: ClientRecord, redirectUri: string, sea
     .map((r) => `<option value="${escapeHtml(r.id)}"${r === cfg.defaultRegion ? " selected" : ""}>${escapeHtml(r.label)} (${escapeHtml(r.id)})</option>`)
     .join("");
   const publisher = client.documentHost
-    ? `<p class="muted">Identified by its publisher <strong>${escapeHtml(client.documentHost)}</strong>.</p>`
-    : `<p class="muted">This app registered itself; its name is its own claim.</p>`;
+    ? `published by <strong>${escapeHtml(client.documentHost)}</strong>`
+    : `<span class="muted">registered itself; the name is its own claim</span>`;
   const body =
     `<h1>Connect to Genesys Cloud</h1>` +
-    `<p>An app wants to act as you in Genesys Cloud, with all the permissions your Genesys login has.</p>` +
-    `<p class="muted">App</p><p class="big">${escapeHtml(client.clientName)}</p>${publisher}` +
-    `<p class="muted">After sign-in you are sent back to</p><p class="big">${escapeHtml(describeRedirect(redirectUri))}</p>` +
-    `<p class="muted">Allow only if you started this connection yourself just now.</p>` +
+    `<p class="lede">An app wants to work in Genesys Cloud as you, with the permissions your Genesys login has in the org you pick.</p>` +
+    `<dl><dt>App</dt><dd>${escapeHtml(client.clientName)}<br>${publisher}</dd>` +
+    `<dt>Returns to</dt><dd>${escapeHtml(describeRedirect(redirectUri))}</dd></dl>` +
     `<form method="post" action="/oauth/authorize">` +
     `<input type="hidden" name="state" value="${escapeHtml(sealedState)}">` +
-    `<label for="region">Genesys Cloud region</label><select id="region" name="region">${options}</select>` +
-    `<div class="row"><button type="submit" name="action" value="deny">Deny</button>` +
+    `<label for="region">Region</label><select id="region" name="region">${options}</select>` +
+    `<p class="muted" style="margin-top:8px">Next you sign in to Genesys Cloud and pick the org.</p>` +
+    `<p class="note">Allow only if you started this connection yourself just now.</p>` +
+    `<div class="actions"><button type="submit" name="action" value="deny">Deny</button>` +
     `<button type="submit" name="action" value="allow" class="primary">Allow and sign in</button></div></form>`;
   const formAction = [...new Set([...cfg.regions.map((r) => `https://${r.loginHost}`), formActionSource(redirectUri)])];
   return htmlPage("Connect to Genesys Cloud", body, { formAction, setCookie: csrfCookie(nonce, STATE_TTL_SECONDS) });
@@ -232,7 +233,9 @@ export function handleCallback(request: Request): Promise<Response> {
       await revokeToken(region, tokens.accessToken);
       return htmlPage(
         "Not allowed",
-        `<h1>Not allowed</h1><p>This Genesys Cloud login may not use this server.</p><p class="muted">If this is your org, add its id <code>${escapeHtml(who.orgId)}</code> to ALLOWED_ORG_IDS. You can close this window.</p>`,
+        `<h1>Not allowed</h1><p class="error">This Genesys Cloud login may not use this server.</p>` +
+          `<dl><dt>Org</dt><dd>${escapeHtml(who.orgName)}<br><code>${escapeHtml(who.orgId)}</code></dd></dl>` +
+          `<p class="muted">If this is you and your org, the owner of this server adds your email to <code>ALLOWED_EMAILS</code> and this org id to <code>ALLOWED_ORG_IDS</code>. Your Genesys session for this app has been signed out; you can close this window.</p>`,
         { status: 403, setCookie: CLEAR_CSRF_COOKIE },
       );
     }

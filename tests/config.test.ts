@@ -36,6 +36,13 @@ describe("config", () => {
     expect(() => loadConfig({ ...base, ...override })).toThrow(ConfigError);
   });
 
+  it("takes the Vercel production domain when PUBLIC_URL is not set", () => {
+    const { PUBLIC_URL: _unused, ...rest } = base;
+    expect(loadConfig({ ...rest, VERCEL_PROJECT_PRODUCTION_URL: "gc-mcp.vercel.app" }).publicUrl).toBe("https://gc-mcp.vercel.app");
+    expect(loadConfig({ ...base, VERCEL_PROJECT_PRODUCTION_URL: "gc-mcp.vercel.app" }).publicUrl).toBe("https://gc.example.com");
+    expect(() => loadConfig(rest)).toThrow(/PUBLIC_URL/);
+  });
+
   it("reads ALLOWED_ORG_IDS=* as any org", () => {
     expect(loadConfig({ ...base, ALLOWED_ORG_IDS: "*" }).allowedOrgIds).toBeNull();
   });

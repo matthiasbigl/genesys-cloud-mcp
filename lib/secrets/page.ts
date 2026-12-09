@@ -1,51 +1,29 @@
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
+import { escapeHtml, renderPage } from "@/lib/ui/page";
 import { config, type Config } from "@/lib/config";
 import { readTicket, ENTER_PATH, type SecretTicket } from "./elicit";
 import { sealSecretRef, SecretError, SECRET_MAX_BYTES } from "./ref";
 
 const MAX_FORM_BYTES = 64 * 1024;
 
-const COPY_SCRIPT =
-  'document.getElementById("copy").addEventListener("click",function(){var r=document.getElementById("ref");r.focus();r.select();' +
-  'var b=this;function ok(){b.textContent="Copied"}' +
-  'if(navigator.clipboard){navigator.clipboard.writeText(r.value).then(ok,function(){document.execCommand("copy")&&ok()})}else if(document.execCommand("copy")){ok()}});';
-const COPY_SCRIPT_HASH = createHash("sha256").update(COPY_SCRIPT).digest("base64");
-
-const STYLE = `body{font-family:system-ui,sans-serif;background:#f6f8fa;color:#10223a;margin:0;padding:2rem 1rem}
-main{max-width:36rem;margin:0 auto;background:#fff;border:1px solid #d0d7de;border-radius:8px;padding:1.5rem 2rem}
-h1{font-size:1.3rem;margin-top:0}dt{font-weight:600;margin-top:.6rem}dd{margin:0;overflow-wrap:anywhere}
-input[type=password]{width:100%;box-sizing:border-box;padding:.5rem;font-size:1rem;margin:.4rem 0 1rem}
-textarea{width:100%;box-sizing:border-box;height:8rem;font-family:ui-monospace,monospace;font-size:.75rem;margin:.4rem 0}
-button{padding:.5rem 1.2rem;font-size:1rem;cursor:pointer}.warn{background:#fff8c5;padding:.6rem;border-radius:6px}
-.err{background:#ffebe9;padding:.6rem;border-radius:6px}.muted{color:#57606a;font-size:.9rem}`;
-
 function esc(s: string): string {
-  return s.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
+  return escapeHtml(s);
 }
 
-function page(status: number, title: string, body: string, opts: { script?: boolean; cookie?: string } = {}): Response {
-  const csp = [
-    "default-src 'none'",
-    "style-src 'unsafe-inline'",
-    opts.script ? `script-src 'sha256-${COPY_SCRIPT_HASH}'` : null,
-    "form-action 'self'",
-    "frame-ancestors 'none'",
-    "base-uri 'none'",
-  ].filter(Boolean).join("; ");
-  const headers = new Headers({
-    "content-type": "text/html; charset=utf-8",
-    "content-security-policy": csp,
-    "cache-control": "no-store",
-    "referrer-policy": "no-referrer",
-    "x-content-type-options": "nosniff",
-    "x-frame-options": "DENY",
-  });
-  if (opts.cookie) headers.append("set-cookie", opts.cookie);
-  const html = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<meta name="robots" content="noindex"><title>${esc(title)}</title><style>${STYLE}</style></head><body><main><h1>${esc(title)}</h1>${body}</main>${
-    opts.script ? `<script>${COPY_SCRIPT}</script>` : ""
-  }</body></html>`;
-  return new Response(html, { status, headers });
+function page(status: number, title: string, body: string, opts: { copy?: boolean; cookie?: string } = {}): Response {
+  let host: string | undefined;
+  try {
+    host = new URL(config().publicUrl).host;
+  } catch {
+    host = undefined;
+  }
+  return renderPage(title, `<h1>${esc(title)}</h1>${body}`, { status, copy: opts.copy, setCookie: opts.cookie, host });
+}
+
+function readableTime(iso: string): string {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso;
+  return new Intl.DateTimeFormat("en-GB", { dateStyle: "medium", timeStyle: "short", timeZone: "UTC" }).format(d) + " UTC";
 }
 
 function cookieName(t: SecretTicket): string {
@@ -82,13 +60,13 @@ ${t.description ? `<dt>Reason the assistant gave</dt><dd>${esc(t.description)}</
 
 function form(token: string, nonce: string, t: SecretTicket, error?: string): string {
   return `${requestDetails(t)}
-<p class="warn">Continue only if you are ${esc(t.email)} and you asked your assistant for this. The assistant never sees what you type here: the server encrypts it, and only this server can use it, for ${esc(t.email)} in this org.</p>
-${error ? `<p class="err">${esc(error)}</p>` : ""}
+<p class="note">Continue only if you are ${esc(t.email)} and you asked your assistant for this. The assistant never sees what you type here: the server encrypts it, and only this server can use it, for ${esc(t.email)} in this org.</p>
+${error ? `<p class="error">${esc(error)}</p>` : ""}
 <form method="post" action="${ENTER_PATH}">
 <input type="hidden" name="t" value="${esc(token)}"><input type="hidden" name="csrf" value="${esc(nonce)}">
 <label for="value">Value of <code>${esc(t.name)}</code></label>
 <input id="value" name="value" type="password" required maxlength="${SECRET_MAX_BYTES}" autocomplete="off" autofocus>
-<button type="submit">Seal secret</button></form>`;
+<div class="actions"><button type="submit" class="primary">Seal secret</button></div></form>`;
 }
 
 export async function handleEnterGet(req: Request, cfg: Config = config()): Promise<Response> {
@@ -152,10 +130,10 @@ export async function handleEnterPost(req: Request, cfg: Config = config()): Pro
     200,
     "Secret sealed",
     `${requestDetails(t)}
-<p>Copy this sealed reference and paste it into the chat with your assistant. It is encrypted: the assistant cannot read the value, and only this server can use it, for ${esc(t.email)} in this org, until ${esc(sealed.expiresAt)}.</p>
+<p>Copy this sealed reference and paste it into the chat with your assistant. It is encrypted: the assistant cannot read the value, and only this server can use it, for ${esc(t.email)} in this org, until ${esc(readableTime(sealed.expiresAt))}.</p>
 <textarea id="ref" readonly spellcheck="false" aria-label="Sealed secret reference">${esc(sealed.ref)}</textarea>
-<button type="button" id="copy">Copy</button>
-<p class="muted">Once pasted, you can close this tab.</p>`,
-    { script: true, cookie: cookie(name, "", 0) },
+<div class="actions"><button type="button" class="primary" data-copy="ref">Copy reference</button></div>
+<p class="muted" style="margin:12px 0 0">Once pasted, you can close this tab.</p>`,
+    { copy: true, cookie: cookie(name, "", 0) },
   );
 }

@@ -32,5 +32,11 @@
     "@types/node": "22.20.7",
     "@types/react": "19.3.3",
     "@types/react-dom": "19.3.0"
+  },
+  "description": "Self-hosted, stateless code-mode MCP server for Genesys Cloud: sign in with your own Genesys login",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/matthiasbigl/genesys-cloud-mcp"
   }
 }

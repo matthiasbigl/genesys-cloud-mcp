@@ -1,89 +1,129 @@
-# genesys-cloud-mcp
+# Genesys Cloud MCP
 
-A self-hosted MCP server for Genesys Cloud. You sign in with your own Genesys login, and the agent acts as you in whichever org you pick at login. Nothing is installed in customer orgs.
+[![CI](https://github.com/matthiasbigl/genesys-cloud-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/matthiasbigl/genesys-cloud-mcp/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-It is a code-mode server: the agent searches the Genesys Platform API catalog (3,369 operations, taken from the published OpenAPI spec), reads the operations it needs, and then writes a short JavaScript program. The program runs in a QuickJS sandbox inside the server and calls the API through `genesys.request()`. The sandbox never sees your token.
+**Your agent, working in Genesys Cloud as you.** A self-hosted MCP server: you sign in with your own Genesys login, pick the org, and the agent can do there what you can do, nothing more. Nothing is installed in customer orgs. It is free to run on Vercel and keeps no state.
 
+[![Deploy with Vercel](https://vercel.com/button)](https://vercel.com/new/clone?repository-url=https%3A%2F%2Fgithub.com%2Fmatthiasbigl%2Fgenesys-cloud-mcp&env=GENESYS_CLIENT_ID,GENESYS_CLIENT_SECRET,SEAL_KEY,ALLOWED_EMAILS,ALLOWED_ORG_IDS&envDescription=The%20Genesys%20OAuth%20client%2C%20a%20random%20sealing%20key%20and%20who%20may%20sign%20in&envLink=https%3A%2F%2Fgithub.com%2Fmatthiasbigl%2Fgenesys-cloud-mcp%23setup&project-name=genesys-cloud-mcp)
+
+<p>
+  <img src="docs/screenshots/home.png" width="32%" alt="Landing page with the connector URL">
+  <img src="docs/screenshots/consent.png" width="32%" alt="Consent page: pick the region, then sign in to Genesys">
+  <img src="docs/screenshots/secret.png" width="32%" alt="Secret entry page: the agent never sees the value">
+</p>
+
+## How it works
+
+The agent doesn't get one tool per endpoint. It gets the whole Platform API (3,369 operations from the published OpenAPI spec) behind two tools that search it and two that run code against it.
+
+```mermaid
+flowchart LR
+  A[Claude] -- "search · describe" --> C[(API catalog<br/>3,369 operations)]
+  A -- "execute(code)" --> S["QuickJS sandbox<br/>no token · no network"]
+  S -- "genesys.request()" --> B{{"Bridge<br/>read-only check · limits<br/>adds your token"}}
+  B --> G[api.mypurecloud.de]
 ```
-Claude ──OAuth 2.1──▶ this server ──your Genesys login──▶ login.mypurecloud.de
-   │                      │
-   └── search / describe / execute ──▶ QuickJS sandbox ──genesys.request()──▶ api.mypurecloud.de
-                                       (no token, no network)   (token added here, outside)
-```
 
-## Tools
+A question like *"Which queues have no members?"* becomes one short program:
+
+```js
+const { body } = await genesys.request({ method: "GET", path: "/api/v2/routing/queues", query: { pageSize: 100 } });
+return body.entities.filter((q) => q.memberCount === 0).map((q) => q.name);
+```
 
 | Tool | What it does |
 |---|---|
+| `search` | Finds operations by words, tag, method or read-only flag |
+| `describe` | Gives an operation's parameters, body and response schema |
+| `execute` | Runs code that may call only read-only operations |
+| `execute_write` | Runs code that may also change data. Marked destructive, so clients can ask you first. Off with `ENABLE_WRITES=false` |
 | `whoami` | The org, region and person this connection acts as |
-| `search` | Finds operations in the catalog by words, tag, method or read-only flag |
-| `describe` | Gives an operation's parameters, body and response schema, or one schema by name |
-| `execute` | Runs code that may only call read-only operations |
-| `execute_write` | Runs code that may also change data (marked destructive, so the client asks first). Missing when `ENABLE_WRITES=false` |
-| `request_secret` | Gives you a link to enter a secret (e.g. a third-party API key) that the agent never sees; you paste back a `gcsecret.…` reference |
-| `inspect_secret_ref` | Shows a reference's name and expiry, never its value |
+| `request_secret` | Gives you a link to type a secret (e.g. a CRM API key) that the agent never sees |
+| `inspect_secret_ref` | Shows a secret reference's name and expiry, never its value |
 
-Code passes a secret as `{ "$secret": "gcsecret.…" }` anywhere in a request. The server swaps in the value outside the sandbox and blanks it out of every response, log and error.
+Every result starts with the org it ran in, so you always see which customer it touched.
 
-## Setup (about 15 minutes)
+## Setup
 
-### 1. Create the Genesys OAuth client
+About 15 minutes. You need admin rights in one Genesys Cloud org per region you work in.
 
-In your **home org** (any org you administer in Frankfurt), go to **Admin → Integrations → OAuth → Add Client**:
+### 1. Pick the address
+
+Choose the Vercel project name now; your server will be `https://<project>.vercel.app`. A custom domain works too: set it as `PUBLIC_URL`.
+
+### 2. Create the Genesys OAuth client
+
+In any org you administer in the region (Frankfurt by default): **Admin → Integrations → OAuth → Add Client**.
 
 | Field | Value |
 |---|---|
 | App Name | `Genesys Cloud MCP` |
 | Grant Types | **Code Authorization** |
-| Authorized redirect URIs | `https://<your-project>.vercel.app/oauth/callback` |
-| Scope | Every scope you want the agent to have. The agent can never exceed your own permissions in an org |
-| Token Duration | `86400` (the server refreshes tokens itself) |
+| Authorized redirect URIs | `https://<project>.vercel.app/oauth/callback` |
+| Scope | The scopes the agent may use. It never gets more than your own permissions in an org |
 
-Save, then copy the **Client ID** and **Client Secret**.
+Save and copy the **Client ID** and **Client Secret**. One client serves every org in its region: you pick the org at sign-in. A customer org may need to approve the app once under **Admin → Integrations → OAuth → Authorized Applications**.
 
-You need one client per region, not per org. To work in a second region (e.g. `mypurecloud.com`), create the same client in an org there and set it as `GENESYS_CLIENT_ID__MYPURECLOUD_COM` / `GENESYS_CLIENT_SECRET__MYPURECLOUD_COM`. When you sign in to a customer org for the first time, that org may need to authorize the app under **Admin → Integrations → OAuth → Authorized Applications**.
+### 3. Deploy
 
-### 2. Deploy to Vercel
+Click **Deploy with Vercel** above, name the project as in step 1, and fill in:
 
-1. Import this repository at [vercel.com/new](https://vercel.com/new). The framework is detected as Next.js; keep the defaults.
-2. Set the environment variables below under **Project → Settings → Environment Variables**, then redeploy.
+| Variable | Value |
+|---|---|
+| `GENESYS_CLIENT_ID` | Client ID from step 2 |
+| `GENESYS_CLIENT_SECRET` | Client Secret from step 2 |
+| `SEAL_KEY` | Output of `node -e "console.log(require('crypto').randomBytes(32).toString('base64url'))"` |
+| `ALLOWED_EMAILS` | Your Genesys login email(s), comma separated |
+| `ALLOWED_ORG_IDS` | The org ids you work in, comma separated, or `*` for any. A sign-in from an unlisted org shows its id |
 
-| Variable | Required | Value |
+Open `https://<project>.vercel.app`. It says **Ready**, or names the setting that is missing and shows the redirect URI to enter in Genesys.
+
+### 4. Connect Claude
+
+**Settings → Connectors → Add custom connector**, URL `https://<project>.vercel.app/mcp`. Pick the region, sign in to Genesys, pick the org. For a second org, add the connector again and sign in there.
+
+### Optional settings
+
+| Variable | Default | Effect |
 |---|---|---|
-| `PUBLIC_URL` | yes | `https://<your-project>.vercel.app` (no trailing slash) |
-| `GENESYS_CLIENT_ID` | yes | Client ID from step 1 (the client of `DEFAULT_REGION`) |
-| `GENESYS_CLIENT_SECRET` | yes | Client Secret from step 1 |
-| `SEAL_KEY` | yes | Output of `node -e "console.log(require('crypto').randomBytes(32).toString('base64url'))"` |
-| `ALLOWED_EMAILS` | yes | Your Genesys login email(s), comma separated |
-| `ALLOWED_ORG_IDS` | yes | The Genesys org ids you work in, comma separated. `*` allows any org. A sign-in from an unlisted org shows its id, so you can add it |
-| `DEFAULT_REGION` | no | Default `mypurecloud.de` (Frankfurt) |
-| `GENESYS_CLIENT_ID__<REGION>` / `GENESYS_CLIENT_SECRET__<REGION>` | no | A client for another region, e.g. `__MYPURECLOUD_COM`, `__MYPURECLOUD_IE`, `__USW2_PURE_CLOUD`. Each one adds that region to the login page |
-| `ALLOWED_REGIONS` | no | Limit the login page to these region ids |
-| `ENABLE_WRITES` | no | `false` removes `execute_write` |
-| `SECRET_TTL_SECONDS` | no | Lifetime of a secret reference, default `86400` (60 to 2592000) |
-| `SEAL_KEY_PREVIOUS` | no | The old key while you rotate `SEAL_KEY`; remove it after 30 days |
-| `ALLOWED_REDIRECT_URIS` | no | Prefixes of MCP client callback URLs. Default: Claude, Cursor and localhost |
+| `PUBLIC_URL` | the Vercel production domain | The server's address, e.g. for a custom domain |
+| `DEFAULT_REGION` | `mypurecloud.de` | The region the `GENESYS_CLIENT_*` client belongs to |
+| `GENESYS_CLIENT_ID__<REGION>`, `GENESYS_CLIENT_SECRET__<REGION>` | none | A client for another region, e.g. `__MYPURECLOUD_COM`, `__MYPURECLOUD_IE`, `__USW2_PURE_CLOUD`. Each adds that region to the sign-in page |
+| `ALLOWED_REGIONS` | all with a client | Limits the sign-in page to these region ids |
+| `ENABLE_WRITES` | `true` | `false` removes `execute_write` |
+| `SECRET_TTL_SECONDS` | `86400` | How long a secret reference works (60 to 2,592,000) |
+| `SEAL_KEY_PREVIOUS` | none | The old key while you rotate `SEAL_KEY` |
+| `ALLOWED_REDIRECT_URIS` | Claude, Cursor, localhost | Prefixes of MCP client callback URLs |
 
-The server refuses to start if a required variable is missing or invalid.
+Functions run in Frankfurt (`fra1`, set in `vercel.json`), next to the Genesys EU API.
 
-### 3. Connect Claude
+## Security
 
-In Claude: **Settings → Connectors → Add custom connector**, URL `https://<your-project>.vercel.app/mcp`. Claude opens the login: pick the region, sign in to Genesys, and pick the org. To work in another org, add the connector a second time and sign in to that org.
+- **Who can get in:** sign-in is your Genesys login. Email and org allowlists are checked at sign-in, on refresh and on every request, so removing someone takes effect at once.
+- **Access:** the agent works with your permissions in one org per connection. `execute` can only read; changes go through `execute_write`, which is marked destructive.
+- **The sandbox:** code runs in a fresh QuickJS WASM sandbox per call. It has no network, no file system and no token. Its only door is `genesys.request()`, which checks the path, adds the token and enforces limits (30 s, 64 MB, 50 calls).
+- **No stored state:** clients, codes and tokens are AES-256-GCM sealed into what the client holds. There is no database to leak.
+- **Secrets:** you type them on this server's page. The agent only handles a sealed reference, and the value is blanked out of everything it sees.
+
+Threat model and known limits: [SECURITY.md](SECURITY.md).
 
 ## Development
 
 ```bash
 npm install
+npm test                 # 200+ tests, including the full sign-in and an end-to-end MCP session
 npm run typecheck
-npm test
-npm run catalog          # rebuild catalog/ from the live Frankfurt spec
-npm run catalog -- ./swagger.json   # or from a local copy
+npm run dev              # needs .env.local, see .env.example
+npm run catalog          # rebuild catalog/ from the live spec (a weekly workflow opens a PR)
 ```
 
-`npm run dev` needs the variables above in `.env.local`, with `PUBLIC_URL=http://localhost:3000` and that URL's `/oauth/callback` on the Genesys client.
+To run outside Vercel: `npm run build && node .next/standalone/server.js` on Node 22.
 
-## Hosting notes
+## Hosting note
 
-Vercel's Hobby plan is free and never bills: it pauses when limits are hit. Its terms allow only non-commercial use; for client work, use Pro or run the same build anywhere Node 22 runs (`npm run build && node .next/standalone/server.js`).
+Vercel's Hobby plan is free and never bills; it pauses at its limits. Its terms allow only non-commercial use, so for client work use Vercel Pro or any Node 22 host.
 
-The server keeps no state: logins, tokens, clients and secret references are encrypted (AES-256-GCM) into the values the client holds. See [SECURITY.md](SECURITY.md).
+## License
+
+[MIT](LICENSE)

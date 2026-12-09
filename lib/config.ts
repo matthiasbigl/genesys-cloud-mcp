@@ -61,7 +61,16 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
     return v;
   };
 
-  const publicUrl = new URL(required("PUBLIC_URL"));
+  // On Vercel the production domain is known without being set by hand.
+  const vercelHost = env.VERCEL_PROJECT_PRODUCTION_URL?.trim();
+  const publicUrlRaw = env.PUBLIC_URL?.trim() || (vercelHost ? `https://${vercelHost}` : "");
+  if (!publicUrlRaw) throw new ConfigError("PUBLIC_URL is not set");
+  let publicUrl: URL;
+  try {
+    publicUrl = new URL(publicUrlRaw);
+  } catch {
+    throw new ConfigError("PUBLIC_URL is not a URL");
+  }
   const isLocal = publicUrl.hostname === "localhost" || publicUrl.hostname === "127.0.0.1";
   if (publicUrl.protocol !== "https:" && !isLocal) throw new ConfigError("PUBLIC_URL must use https");
 
