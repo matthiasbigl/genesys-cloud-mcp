@@ -48,22 +48,64 @@ One operation by `operationId`: method, path, summary and description, tags, sco
 
 ## execute and execute_write
 
-`code` is the body of an async JavaScript function, at most 50,000 characters; `return` the result. The only door out is:
+`code` is the body of an async JavaScript function, at most 50,000 characters; `return` the result. The main door out is:
 
 ```js
 const { status, body, headers } = await genesys.request({ method, path, query, body });
 ```
 
-- `path` is a concrete `/api/v2/...` path, with ids filled in. Encode ids and names with `encodeURIComponent`.
+- `path` is a concrete `/api/v2/...` path, with ids filled in (or `/uploads/v2/...` for a file upload in `execute_write`). Encode ids and names with `encodeURIComponent`.
 - `query` is a flat object; a value can be a string, number, boolean or an array of up to 100 of them.
 - `headers` holds only `content-type`, `inin-correlation-id` and `retry-after`.
 - `console.log` (and `info`, `warn`, `error`, `debug`) lines come back under `Logs`.
 
 `execute` may call only operations the catalog marks read-only: GET, and POSTs with a `:readonly` scope on a query or search path. Anything else fails with a message naming the operation and pointing to `execute_write`. A path that is not in the catalog fails with `... is not a documented Genesys Cloud API operation`.
 
-Limits per run: 30 s, 64 MB of memory, 50 API calls (4 at a time), 20 s per call, 1 MB per request body and 5 MB per response. A read that gets 429 or 503, or a write that gets 429, is retried up to twice. Each run gets a fresh sandbox, so nothing carries over between calls.
+Limits per run: 55 s, 64 MB of memory, 100 calls (4 at a time), 20 s per call, 1 MB per request body and 5 MB per response, and a 100 KB result. A read that gets 429 or 503, or a write that gets 429, is retried up to twice. Each run gets a fresh sandbox, so nothing carries over between calls. Large data, such as an Architect flow configuration, has to be cut down in the code.
 
-`execute_write` is the same, but may also call operations that create, change or delete data. It acts with your full rights in that org. Clients see it as destructive and the agent is told to say what will change before calling it. `ENABLE_WRITES=false` removes it.
+### Helpers
+
+```js
+const queues = await genesys.paginate({ path: "/api/v2/routing/queues", query: { pageSize: 100 }, maxItems: 500 });
+await genesys.sleep(2000);
+const file = await genesys.fetchSigned(job.body.downloadUrl);
+```
+
+- `paginate({ path, query, maxItems })` GETs page after page and returns the items (`entities`, or the first list in the body) up to `maxItems` (default 1,000). It follows `cursor` in the body (sent back as the `cursor` query, as analytics job results and audit query results use it), then `nextUri`, then `pageNumber` below `pageCount`. Each page is a call. A page with status 400 or more throws.
+- `sleep(ms)` waits up to 5,000 ms per call, for polling async jobs (analytics details jobs, audit queries, flow jobs). It throws rather than run past the run's 55 s.
+- `fetchSigned(url, { method, body, bodyBase64, contentType, headers })` fetches a presigned URL. The URL must have appeared, exactly as written, in a Genesys API response body earlier in the same run, and point at a Genesys host of the region or at AWS S3. No token or other credential header is sent; `headers` passes only `x-amz-*` and `content-md5`. It resolves to `{ status, contentType, text }`, or `base64` in place of `text` when the content is not UTF-8 text. 5 MB down, 1 MB up, each one a call. In `execute` it only GETs.
+
+Where the URLs come from:
+
+| Use | Operation | Field |
+|---|---|---|
+| Architect flow export (download) | `GET /api/v2/flows/export/jobs/{jobId}` | `downloadUrl` |
+| Architect flow import (upload, PUT) | `POST /api/v2/flows/jobs` | `presignedUrl`, with `headers` to send |
+| Data table CSV export (download) | `GET /api/v2/flows/datatables/{id}/export/jobs/{jobId}` | `downloadURI` |
+| Data table CSV import (upload, PUT) | `POST /api/v2/flows/datatables/{id}/import/jobs` | `uploadURI`, with `uploadHeaders` |
+| Knowledge document upload (PUT) | `POST /api/v2/knowledge/documentuploads` | `url`, with `headers` |
+| Contact list export (download) | `GET /api/v2/outbound/contactlists/{id}/export` | `uri`, a `/api/v2/downloads/{id}` address: GET that with `issueRedirect=false` and fetch its `url` |
+| Script export (download) | `POST /api/v2/scripts/{id}/export` | `url`, the same downloads address |
+| Architect prompt resource (WAV) | `GET /api/v2/architect/prompts/{id}/resources/{lang}` | `uploadUri`: an `apps.<region>/uploads/v2/...` address, so a file upload below, with its path and query |
+
+`execute_write` is the same, but may also call operations that create, change or delete data. It acts with your full rights in that org. Clients see it as destructive and the agent is told to say what will change before calling it. `ENABLE_WRITES=false` removes it. Only here may `fetchSigned` PUT or POST, and only here can a file be uploaded:
+
+```js
+await genesys.request({
+  method: "POST",
+  path: "/uploads/v2/contactlist",
+  form: {
+    file: { filename: "contacts.csv", contentType: "text/csv", text: csv }, // or base64
+    fields: { id: contactListId, fileType: "contactlist", "contact-id-name": "id" },
+  },
+});
+```
+
+A path under `/uploads/v2/` (for example `/uploads/v2/scripter` or `/uploads/v2/contactlist`) goes to `https://apps.<region>`, as the Genesys docs name it, with your token and the form as multipart data. The file is at most 1 MB; `file.field` names its form field (default `file`).
+
+Some writes are never sent, in either tool: to roles and grants, OAuth clients, org trusts, integration credentials, passwords, identity providers and org security settings. The full list is in [SECURITY.md](../SECURITY.md); `WRITE_DENY_EXTRA` adds to it.
+
+Every call also writes one line to the server's audit log ([configuration](configuration.md#audit-log)). What the agent reads is not masked.
 
 ### Worked example
 

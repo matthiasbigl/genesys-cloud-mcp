@@ -92,6 +92,7 @@ One client serves every org in its region: you pick the org at sign-in. A custom
 | `GENESYS_CLIENT_ID__<REGION>`, `GENESYS_CLIENT_SECRET__<REGION>` | none | A client for another region, e.g. `__MYPURECLOUD_COM`, `__MYPURECLOUD_IE`, `__USW2_PURE_CLOUD`. Each adds that region to the sign-in page |
 | `ALLOWED_REGIONS` | all with a client | Limits the sign-in page to these region ids |
 | `ENABLE_WRITES` | `true` | `false` removes `execute_write` |
+| `WRITE_DENY_EXTRA` | none | More path prefixes no write may touch, on top of the built-in list, comma separated |
 | `TRUSTED_ORGS` | on | `off` signs in to the home org only, without the orgs that trust it |
 | `SECRET_TTL_SECONDS` | `86400` | How long a secret reference works (60 to 2,592,000) |
 | `SEAL_KEY` | derived from the client secret | Your own sealing key (32+ random bytes, base64url). Set one to rotate it apart from the client secret |
@@ -104,7 +105,9 @@ Functions run in Frankfurt (`fra1`, set in `vercel.json`), next to the Genesys E
 
 - **Who can get in:** sign-in is your Genesys login. Email and org allowlists are checked at sign-in, on refresh and on every request; after you change them, redeploy. Only the production address answers: older deployment and preview URLs are refused.
 - **Access:** the agent works with your permissions in one org per connection. `execute` can only read; changes go through `execute_write`, which is marked destructive.
-- **The sandbox:** code runs in a fresh QuickJS WASM sandbox per call. It has no network, no file system and no token. Its only door is `genesys.request()`, which checks the path, adds the token and enforces limits (30 s, 64 MB, 50 calls).
+- **The sandbox:** code runs in a fresh QuickJS WASM sandbox per call. It has no network, no file system and no token. Its only doors are `genesys.request()`, which checks the path, adds the token and enforces limits (55 s, 64 MB, 100 calls), and `genesys.fetchSigned()`, which only follows a presigned URL that Genesys returned in the same run, and never sends a token.
+- **Never-allowed writes:** changes to roles and grants, OAuth clients, org trusts, integration credentials, passwords, identity providers and org security settings are refused before they reach Genesys, even in `execute_write`. `WRITE_DENY_EXTRA` adds to the list.
+- **Audit log:** every call writes one JSON line to the server log (Vercel's logs): tool, user id, org ids, method, the path with ids as `:id`, status and time. No bodies, query strings, headers, tokens, signed URLs or personal data.
 - **No stored state:** clients, codes and tokens are AES-256-GCM sealed into what the client holds. There is no database to leak.
 - **Secrets:** you type them on this server's page. The agent only handles a sealed reference, and the value is blanked out of everything it sees.
 

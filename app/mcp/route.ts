@@ -13,7 +13,11 @@ const INSTRUCTIONS =
   "then call them in code with execute (read-only) or execute_write (changes data; tell the person what will change first). " +
   "Every tool that acts takes org: the name or id of a customer org that trusts the person's home org, from the orgs tool; " +
   "without it, calls go to the home org. When the person says to work in an org, pass that org on every call until they say otherwise. " +
-  "Each result starts with the org it ran in. Call whoami if unsure which org you are acting in.";
+  "Each result starts with the org it ran in. Call whoami if unsure which org you are acting in. " +
+  "In code, genesys.paginate({ path, query, maxItems }) collects every page of a list, genesys.sleep(ms) (up to 5000 ms) waits while polling an async job, " +
+  "and genesys.fetchSigned(url) downloads from a presigned URL an API response gave in the same run (uploads to one need execute_write). " +
+  "A run makes up to 100 calls in 55 s and returns at most 100 KB: cut large data, such as an Architect flow configuration, down in code. " +
+  "Writes to roles, grants, OAuth clients, org trusts, credentials, passwords, identity providers and org security settings are always refused.";
 
 const mcp = createMcpHandler(registerTools, {
   serverInfo: { name: "genesys-cloud-mcp", version: "0.1.0" },

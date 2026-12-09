@@ -2,6 +2,7 @@ import type { AuthInfo, McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
 import { describeOperation, describeSchema, searchOperations } from "@/lib/catalog";
 import { config } from "@/lib/config";
+import type { AuditContext } from "@/lib/genesys/request";
 import { findRegion } from "@/lib/regions";
 import { inspectSecretRefTool, requestSecretTool } from "@/lib/secrets/tools";
 import type { AccessClaims } from "@/lib/session";
@@ -44,6 +45,12 @@ function orgErrors<A>(fn: (args: A, ctx: Ctx) => Promise<ReturnType<typeof text>
   };
 }
 
+/** The person's id and home org, never their name or email: the audit log keeps no personal data. */
+function auditFor(ctx: Ctx, tool: string): AuditContext {
+  const home = session(ctx);
+  return { tool, userId: home.sub, homeOrgId: home.orgId };
+}
+
 function where(s: AccessClaims): string {
   return `Org: ${s.orgName} (${s.orgId}), region ${findRegion(s.region)?.label ?? s.region}, signed in as ${s.email}`;
 }
@@ -68,8 +75,21 @@ function renderOutcome(s: AccessClaims, o: ExecuteOutcome) {
 const CODE_HELP =
   "Write the body of an async JavaScript function; `return` the result. Call the API with " +
   "`await genesys.request({ method, path, query, body })`, which resolves to `{ status, body, headers }`. " +
-  "path is a concrete /api/v2/... path from the catalog, query a flat object. Up to 50 calls per run, 30 s. " +
-  "Return only what is needed: filter and aggregate in code. A secret ref from request_secret goes in a body or query as `{ \"$secret\": \"<ref>\" }`.";
+  "path is a concrete /api/v2/... path from the catalog, query a flat object. " +
+  "`await genesys.paginate({ path, query, maxItems })` GETs every page (pageNumber/pageCount, nextUri or cursor) and returns the items; each page is a call. " +
+  "`await genesys.sleep(ms)` waits up to 5000 ms, for polling async jobs (analytics details jobs, audit queries, flow jobs). " +
+  "`await genesys.fetchSigned(url)` GETs a presigned URL that a response earlier in the same run returned verbatim (Genesys or S3 host, no token sent); it resolves to `{ status, contentType, text }` or `{ ..., base64 }` for binary, up to 5 MB. " +
+  "Examples: downloadUrl of GET /api/v2/flows/export/jobs/{jobId}, downloadURI of a data table export job, url of GET /api/v2/downloads/{id} with query issueRedirect=false (contact list export uri and script export url point there). " +
+  "Up to 100 calls per run (fetchSigned and each page count), 55 s, a 100 KB result: cut large data such as Architect flow configurations down in code and return only what is needed. " +
+  "A secret ref from request_secret goes in a body or query as `{ \"$secret\": \"<ref>\" }`.";
+
+const WRITE_HELP =
+  "Also here: `genesys.fetchSigned(url, { method: 'PUT' | 'POST', body | bodyBase64, contentType, headers })` uploads up to 1 MB to a presigned URL; " +
+  "headers passes x-amz-* and content-md5 only, as the response's headers/uploadHeaders list them. Upload URLs: presignedUrl of POST /api/v2/flows/jobs (flow YAML import), " +
+  "uploadURI of POST /api/v2/flows/datatables/{id}/import/jobs (CSV), url of POST /api/v2/knowledge/documentuploads. " +
+  "File uploads to /uploads/v2/... (e.g. /uploads/v2/scripter, /uploads/v2/contactlist, a prompt resource's uploadUri path and query): " +
+  "`genesys.request({ method: 'POST', path, query, form: { file: { filename, contentType, text | base64, field? }, fields: { ... } } })`, up to 1 MB. " +
+  "Writes that change roles, grants, OAuth clients, trusts, credentials, passwords, identity providers or org security settings are always refused.";
 
 export function registerTools(server: McpServer): void {
   server.registerTool(
@@ -151,13 +171,13 @@ export function registerTools(server: McpServer): void {
     "execute",
     {
       title: "Run read-only code against Genesys Cloud",
-      description: `Run JavaScript in a sandbox against one org: your home org, or the one you pass as org. Only operations that read data are allowed. ${CODE_HELP}`,
+      description: `Run JavaScript in a sandbox against one org: your home org, or the one you pass as org. Only operations that read data are allowed, and fetchSigned only GETs. ${CODE_HELP}`,
       inputSchema: z.object({ code: z.string().min(1).max(50_000), org: ORG_FIELD }),
       annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: true },
     },
     orgErrors(async ({ code, org }: { code: string; org?: string }, ctx) => {
       const s = sessionIn(ctx, org);
-      return renderOutcome(s, await executeCode(s, code, "read"));
+      return renderOutcome(s, await executeCode(s, code, "read", auditFor(ctx, "execute")));
     }),
   );
 
@@ -166,13 +186,13 @@ export function registerTools(server: McpServer): void {
       "execute_write",
       {
         title: "Run code that may change data in Genesys Cloud",
-        description: `Like execute, but operations that create, change or delete data are allowed. Acts with the person's full rights in that org: tell the person what will change before calling. ${CODE_HELP}`,
+        description: `Like execute, but operations that create, change or delete data are allowed. Acts with the person's full rights in that org: tell the person what will change before calling. ${CODE_HELP} ${WRITE_HELP}`,
         inputSchema: z.object({ code: z.string().min(1).max(50_000), org: ORG_FIELD }),
         annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
       },
       orgErrors(async ({ code, org }: { code: string; org?: string }, ctx) => {
         const s = sessionIn(ctx, org);
-        return renderOutcome(s, await executeCode(s, code, "write"));
+        return renderOutcome(s, await executeCode(s, code, "write", auditFor(ctx, "execute_write")));
       }),
     );
   }
