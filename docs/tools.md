@@ -1,6 +1,6 @@
 # Tools reference
 
-The agent does not get one tool per endpoint. It gets the Genesys Cloud Platform API (3,369 operations from the published OpenAPI spec, in `catalog/`) behind two tools that search it and two that run code against it, plus four small ones.
+The agent does not get one tool per endpoint. It gets the Genesys Cloud Platform API (3,369 operations from the published OpenAPI spec, in `catalog/`) behind two tools that search it and two that run code against it, plus five small ones.
 
 | Tool | Inputs | Changes data |
 |---|---|---|
@@ -10,6 +10,7 @@ The agent does not get one tool per endpoint. It gets the Genesys Cloud Platform
 | `execute_write` | `code`, `org?` | yes |
 | `orgs` | none | no |
 | `whoami` | `org?` | no |
+| `ui_link` | `kind`, `id` (one or up to 50), `flowType?`, `org?` | no |
 | `request_secret` | `name`, `description?`, `org?` | no |
 | `inspect_secret_ref` | `ref`, `org?` | no |
 
@@ -111,6 +112,8 @@ const { status, bytes } = await genesys.transfer({ from, to, headers, method, co
 The server GETs `from` and streams the body straight into a `PUT` (the default) or `POST` to `to`, chunk by chunk, so the file never enters the sandbox and is never held whole. `to` must have appeared in a response in this run, on a Genesys host of the region or S3, like a `fetchSigned` URL. `from` is such a URL or a handle. No token or credential is sent to either side; `headers` passes only `x-amz-*` and `content-md5`; the source's `content-length` is passed on, as S3 presigned PUTs need it. Redirects are refused. A transfer stops at `TRANSFER_MAX_MB` (default 50 MB) and counts as one call. It resolves to the upload's `status` and the `bytes` sent.
 
 A path under `/uploads/v2/` (for example `/uploads/v2/scripter` or `/uploads/v2/contactlist`) goes to `https://apps.<region>`, as the Genesys docs name it, with your token and the form as multipart data. The file is at most 1 MB; `file.field` names its form field (default `file`).
+
+The published OpenAPI spec leaves these uploads out, so the server adds them to the catalog itself (`lib/catalog-uploads.ts`), where a rebuild of `catalog/` cannot drop them: `search` for `upload` lists them, and `describe` shows each one's form fields. They are `postUploadsScripter` (a script export, with `scriptName` and an optional `scriptIdToReplace`), `postUploadsContactlist` (`id`, `fileType: "contactlist"`, `contact-id-name`), `postUploadsDnclist` (the same path, with `fileType: "dnclist"`, `phoneColumns`, `emailColumns`) and `postUploadsPromptResource` (the path and query of a prompt resource's `uploadUri`).
 
 Some writes are never sent, in either tool: to roles and grants, OAuth clients, org trusts, integration credentials, passwords, identity providers and org security settings. The full list is in [SECURITY.md](../SECURITY.md); `WRITE_DENY_EXTRA` adds to it.
 
@@ -217,6 +220,36 @@ Result:
 ```
 
 Filter and count in the code, so only the answer comes back. A failed run ends with `Error: <message>` in place of `Result`, and the tool result is marked as an error.
+
+## ui_link
+
+The address that opens an object in the Genesys Cloud web app (Admin, Architect or Scripter), so the agent hands the person a link instead of guessing one. The agent is told to give it whenever it tells the person about an object.
+
+- `kind`: one of the kinds below.
+- `id`: one id, or a list of up to 50 of the same kind.
+- `flowType`: for `flow`, the type of every id as `GET /api/v2/flows` gives it (`INBOUNDCALL`, `WORKFLOW`, ...). Without it the server reads the types with one `GET /api/v2/flows?id=...` in the org.
+- `org`: as for the other tools.
+
+Links are on the region's apps host, `https://apps.<region>` (`apps.mypurecloud.de`, `apps.mypurecloud.com`, `apps.euw2.pure.cloud`, ...). The web app opens in whatever org the browser is signed in to, so the answer names the org, and for a customer org tells the person to switch to it in the web app first. Nothing is written and no token goes into a link.
+
+| `kind` | Path after `https://apps.<region>` | Format | Source |
+|---|---|---|---|
+| `flow` | `/architect/#/{type}/flows/{id}/latest` | confirmed | `{type}` is the API flow type in lower case (`inboundcall`, `inboundshortmessage`, `inqueuecall`, `bot`, `digitalbot`, `commonmodule`, `workflow`, `workitem`, ...): Architect's own flow-type ids and its flow-reference link builder (`apps.mypurecloud.com/architect/` bundle); a published link `/architect/#/inboundcall/flows/{id}/latest` (github.com/James-Rhodes-G/ChromeExtension, `js/utterance.js`). The retired `SPEECH` type gets no link |
+| `trigger` | `/directory/#/admin/triggers/edit/{id}` | inferred | Admin hands `/admin/triggers` to `triggers-ui`, whose route table has `/edit/:id` |
+| `outbound_ruleset` | `/directory/#/admin/outbound/admin/ruleManagement/ruleSets/update/{id}` | inferred | Route table of the `outbound` app (call and contact list rule sets) |
+| `digital_ruleset` | `/directory/#/admin/outbound/admin/ruleManagement/digitalRuleSets/update/{id}` | inferred | Same |
+| `campaign` | `/directory/#/admin/outbound/admin/campaignManagement/campaigns/update/{id}` | inferred | Same |
+| `messaging_campaign` | `/directory/#/admin/outbound/admin/campaignManagement/messagingCampaigns/update/{id}` | inferred | Same |
+| `contact_list` | `/directory/#/admin/outbound/admin/lists/contactLists/update/{id}` | inferred | Same |
+| `dnc_list` | `/directory/#/admin/outbound/admin/lists/dncLists/update/{id}` | inferred | Same |
+| `script` | `/directory/#/admin/scripts/{id}` | inferred | Admin hands `/admin/scripts` to Scripter's `/scripts`, whose edit route is `/scripts/{id}` |
+| `queue` | `/directory/#/admin/organization/queues/{id}` | confirmed | Published link (github.com/James-Rhodes-G/ChromeExtension, `js/queues.js`); Admin's queue detail page is assigned `/admin/organization/queues` |
+| `user` | `/directory/#/admin/directory/peopleV2/{id}` | confirmed | Published link (github.com/James-Rhodes-G/ChromeExtension, `js/users.js`); Admin's menu still lists `peopleV2` beside `peopleV3` |
+| `datatable` | `/directory/#/admin/routing/datatables/{id}` | confirmed | Genesys's premium app wizard (github.com/MyPureCloud/purecloud-premium-app, `docs/wizard/scripts/enums.js`) |
+| `data_action` | `/directory/#/admin/integrations/actions/{id}/summary` | inferred | Admin hands `/admin/integrations/actions` to `actions-admin-ui`, whose route is `/actions/{id}/summary` |
+| `integration` | `/directory/#/admin/integrations/apps/{id}` | inferred | `integrations-admin-ui` routes `/integrations/{id}`; the older `/admin/integrations/apps/{type}/{id}` is in Genesys's premium app wizard |
+
+"Inferred" means read from the route tables in the web app's own scripts (served publicly on the apps host), not seen in a published link; the answer says so for those kinds. Wrap-up codes have no page of their own in the web app (they are edited in the list), so there is no kind for them.
 
 ## orgs
 

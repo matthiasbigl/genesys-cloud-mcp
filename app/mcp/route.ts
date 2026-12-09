@@ -14,6 +14,7 @@ const INSTRUCTIONS =
   "Every tool that acts takes org: the name or id of a customer org that trusts the person's home org, from the orgs tool; " +
   "without it, calls go to the home org. When the person says to work in an org, pass that org on every call until they say otherwise. " +
   "Each result starts with the org it ran in. Call whoami if unsure which org you are acting in. " +
+  "When you tell the person about an object (a flow, trigger, rule set, script, queue and so on), give the ui_link: the tool returns the URL that opens it in Genesys Cloud. " +
   "In code, genesys.paginate({ path, query, maxItems }) collects every page of a list, genesys.sleep(ms) (up to 5000 ms) waits while polling an async job, " +
   "and genesys.fetchSigned(url) downloads from a presigned URL an API response gave in the same run (uploads to one need execute_write). " +
   "To copy a file between orgs (an Architect flow from DEV to PROD), use two runs, since a run acts in one org: in the source org return genesys.handle(downloadUrl) " +

@@ -1,5 +1,6 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
+import { UPLOAD_OPERATIONS } from "./catalog-uploads";
 
 export type Schema = { [key: string]: unknown };
 
@@ -93,7 +94,7 @@ function readJson(name: string): unknown {
 
 function load(): Catalog {
   if (catalog) return catalog;
-  const ops = readJson("operations.json") as OperationRecord[];
+  const ops = [...(readJson("operations.json") as OperationRecord[]), ...UPLOAD_OPERATIONS];
   const byId = new Map<string, OperationRecord>();
   const byIdLower = new Map<string, OperationRecord>();
   const byTemplate = new Map<string, OperationRecord[]>();

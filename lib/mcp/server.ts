@@ -1,12 +1,13 @@
 import type { AuthInfo, McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
-import { describeOperation, describeSchema, searchOperations } from "@/lib/catalog";
+import { describeOperation, describeSchema, pathWords, searchOperations } from "@/lib/catalog";
 import { config } from "@/lib/config";
-import type { AuditContext } from "@/lib/genesys/request";
+import { type AuditContext, createGenesysRequester } from "@/lib/genesys/request";
+import { ARCHITECT_FLOW_TYPES, type FlowInfo, UI_LINK_KIND_NAMES, UI_LINK_MAX_IDS, uiLinks } from "@/lib/genesys/ui-links";
 import { findRegion } from "@/lib/regions";
 import { inspectSecretRefTool, requestSecretTool } from "@/lib/secrets/tools";
 import type { AccessClaims } from "@/lib/session";
-import { executeCode, type ExecuteOutcome } from "./execute";
+import { executeCode, type ExecuteOutcome, matchOperation } from "./execute";
 import { actIn, orgChoices } from "./orgs";
 
 const MAX_TEXT = 24_000;
@@ -109,6 +110,9 @@ const WRITE_HELP =
   "To roll back, GET the object for its current version (Genesys uses optimistic version numbers), then PUT the before state back with it. A DELETE cannot be truly undone: a recreated object gets a new id. " +
   "Writes that change roles, grants, OAuth clients, trusts, credentials, passwords, identity providers or org security settings are always refused.";
 
+const UPLOAD_HELP =
+  "File uploads go to /uploads/v2/... (scripts, contact lists, DNC lists, prompt audio) with `form: { file: { filename, contentType, text | base64 }, fields }`; search \"upload\" lists them and describe shows each one's form fields.";
+
 export function registerTools(server: McpServer): void {
   server.registerTool(
     "whoami",
@@ -204,7 +208,7 @@ export function registerTools(server: McpServer): void {
       "execute_write",
       {
         title: "Run code that may change data in Genesys Cloud",
-        description: `Like execute, but operations that create, change or delete data are allowed. Acts with the person's full rights in that org: tell the person what will change before calling. ${CODE_HELP} ${WRITE_HELP}`,
+        description: `Like execute, but operations that create, change or delete data are allowed. Acts with the person's full rights in that org: tell the person what will change before calling. ${CODE_HELP} ${WRITE_HELP} ${UPLOAD_HELP}`,
         inputSchema: z.object({ code: z.string().min(1).max(50_000), org: ORG_FIELD }),
         annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
       },
@@ -214,6 +218,45 @@ export function registerTools(server: McpServer): void {
       }),
     );
   }
+
+  server.registerTool(
+    "ui_link",
+    {
+      title: "Link to an object in the Genesys Cloud web app",
+      description:
+        "When you tell the person about an object, give the ui_link: the URL that opens it in Genesys Cloud (Admin, Architect or Scripter) on their region's apps host, " +
+        "instead of guessing a URL. Up to 50 ids of one kind per call. For a flow it reads the flow type (one GET /api/v2/flows) unless you pass flowType. " +
+        "The links open in the org the browser is signed in to, so for a customer org the person switches org in the UI first; the answer says so.",
+      inputSchema: z.object({
+        kind: z.enum(UI_LINK_KIND_NAMES),
+        id: z.union([z.string().min(1).max(200), z.array(z.string().min(1).max(200)).min(1).max(UI_LINK_MAX_IDS)]),
+        flowType: z.enum(ARCHITECT_FLOW_TYPES).optional().describe("For kind flow: the type of every id (as GET /api/v2/flows gives it), to skip the lookup."),
+        org: ORG_FIELD,
+      }),
+      annotations: { readOnlyHint: true, openWorldHint: false },
+    },
+    orgErrors(async ({ kind, id, flowType, org }: { kind: (typeof UI_LINK_KIND_NAMES)[number]; id: string | string[]; flowType?: string; org?: string }, ctx) => {
+      const s = sessionIn(ctx, org);
+      const lookupFlows = async (ids: string[]) => {
+        const requester = createGenesysRequester({ session: s, mode: "read", matchOperation, pathWords: pathWords(), audit: { context: auditFor(ctx, "ui_link") } });
+        const { status, body } = await requester.request({ method: "GET", path: "/api/v2/flows", query: { id: ids, pageSize: ids.length } }).catch((e: unknown) => {
+          throw new OrgError(`Reading the flow types failed: ${e instanceof Error ? e.message : String(e)}. Pass flowType if you know it.`);
+        });
+        if (status >= 400) throw new OrgError(`Reading the flow types failed with status ${status}. Pass flowType if you know it.`);
+        const entities = ((body as { entities?: { id: string; name?: string; type?: string }[] }).entities ?? []).filter((f) => f.type);
+        return new Map(entities.map((f) => [f.id, { name: f.name, type: f.type } as FlowInfo]));
+      };
+      const result = await uiLinks({
+        kind,
+        ids: Array.isArray(id) ? id : [id],
+        region: s.region,
+        org: { id: s.orgId, name: s.orgName, home: s.orgId === session(ctx).orgId },
+        flowType,
+        lookupFlows,
+      });
+      return text(`${where(s)}\n\n${result.text}`, !result.ok);
+    }),
+  );
 
   server.registerTool(
     "request_secret",
