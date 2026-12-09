@@ -12,8 +12,10 @@ const securityHeaders = [
 const config: NextConfig = {
   poweredByHeader: false,
   reactStrictMode: true,
-  serverExternalPackages: ["quickjs-emscripten"],
-  outputFileTracingIncludes: { "/**": ["./catalog/**/*"] },
+  serverExternalPackages: ["quickjs-emscripten", "@jitl/quickjs-wasmfile-release-sync"],
+  outputFileTracingIncludes: {
+    "/**": ["./catalog/**/*", "./node_modules/@jitl/quickjs-wasmfile-release-sync/dist/**"],
+  },
   output: "standalone",
   async headers() {
     return [{ source: "/:path*", headers: securityHeaders }];

@@ -1,6 +1,6 @@
 import { EncryptJWT, jwtDecrypt, errors } from "jose";
 
-export type Purpose = "client" | "state" | "code" | "access" | "refresh";
+export type Purpose = "client" | "state" | "code" | "access" | "refresh" | "secret" | "secret-ticket";
 
 const keyCache = new WeakMap<Uint8Array, Map<Purpose, Promise<Uint8Array>>>();
 
