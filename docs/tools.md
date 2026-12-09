@@ -73,6 +73,7 @@ const file = await genesys.fetchSigned(job.body.downloadUrl);
 
 - `paginate({ path, query, maxItems })` GETs page after page and returns the items (`entities`, or the first list in the body) up to `maxItems` (default 1,000). It follows `cursor` in the body (sent back as the `cursor` query, as analytics job results and audit query results use it), then `nextUri`, then `pageNumber` below `pageCount`. Each page is a call. A page with status 400 or more throws.
 - `sleep(ms)` waits up to 5,000 ms per call, for polling async jobs (analytics details jobs, audit queries, flow jobs). It throws rather than run past the run's 55 s.
+- `handle(url)` seals a download URL that `fetchSigned` could GET into an opaque handle for `transfer` in a later run. See [moving a file between orgs](#moving-a-file-between-orgs).
 - `fetchSigned(url, { method, body, bodyBase64, contentType, headers })` fetches a presigned URL. The URL must have appeared, exactly as written, in a Genesys API response body earlier in the same run, and point at a Genesys host of the region or at AWS S3. No token or other credential header is sent; `headers` passes only `x-amz-*` and `content-md5`. It resolves to `{ status, contentType, text }`, or `base64` in place of `text` when the content is not UTF-8 text. 5 MB down, 1 MB up, each one a call. In `execute` it only GETs.
 
 Where the URLs come from:
@@ -101,11 +102,45 @@ await genesys.request({
 });
 ```
 
+`execute_write` also has `transfer`, for files too large for the sandbox or that should not pass through the agent:
+
+```js
+const { status, bytes } = await genesys.transfer({ from, to, headers, method, contentType });
+```
+
+The server GETs `from` and streams the body straight into a `PUT` (the default) or `POST` to `to`, chunk by chunk, so the file never enters the sandbox and is never held whole. `to` must have appeared in a response in this run, on a Genesys host of the region or S3, like a `fetchSigned` URL. `from` is such a URL or a handle. No token or credential is sent to either side; `headers` passes only `x-amz-*` and `content-md5`; the source's `content-length` is passed on, as S3 presigned PUTs need it. Redirects are refused. A transfer stops at `TRANSFER_MAX_MB` (default 50 MB) and counts as one call. It resolves to the upload's `status` and the `bytes` sent.
+
 A path under `/uploads/v2/` (for example `/uploads/v2/scripter` or `/uploads/v2/contactlist`) goes to `https://apps.<region>`, as the Genesys docs name it, with your token and the form as multipart data. The file is at most 1 MB; `file.field` names its form field (default `file`).
 
 Some writes are never sent, in either tool: to roles and grants, OAuth clients, org trusts, integration credentials, passwords, identity providers and org security settings. The full list is in [SECURITY.md](../SECURITY.md); `WRITE_DENY_EXTRA` adds to it.
 
 Every call also writes one line to the server's audit log ([configuration](configuration.md#audit-log)). What the agent reads is not masked.
+
+### Moving a file between orgs
+
+A run acts in one org. Copying a file between orgs takes two runs, linked by a handle. `genesys.handle(url)` works in `execute` and `execute_write`: it takes a URL that a response in the run gave, and returns an opaque string, the URL sealed for you and your home org, valid for 15 minutes (less if the URL expires sooner). The agent never sees the URL inside it. Only you, signed in from the same home org, can pass it to `transfer`.
+
+An Architect flow from DEV to PROD. Run 1, in DEV. Starting an export job is a write in the catalog, so this is `execute_write`; reading a job already started works in `execute`:
+
+```js
+const { body: job } = await genesys.request({ method: "POST", path: "/api/v2/flows/export/jobs", body: { flows: [{ flow: { id: flowId } }] } });
+for (;;) {
+  const { body } = await genesys.request({ method: "GET", path: `/api/v2/flows/export/jobs/${job.id}` });
+  if (body.downloadUrl) return genesys.handle(body.downloadUrl);
+  if (body.status === "Failure") throw new Error("export failed");
+  await genesys.sleep(2000);
+}
+```
+
+Run 2, in PROD, with `execute_write`:
+
+```js
+const { body: job } = await genesys.request({ method: "POST", path: "/api/v2/flows/jobs", body: {} });
+const sent = await genesys.transfer({ from: handle, to: job.presignedUrl, headers: job.headers });
+// then poll GET /api/v2/flows/jobs/{job.id} until the import is done
+```
+
+Data tables work the same way: `downloadURI` of `GET /api/v2/flows/datatables/{id}/export/jobs/{jobId}` in the source org, `uploadURI` with `uploadHeaders` of `POST /api/v2/flows/datatables/{id}/import/jobs` in the target. The audit line of the transfer names the source org from the handle and the org it ran in.
 
 ### Worked example
 

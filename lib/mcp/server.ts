@@ -80,6 +80,7 @@ const CODE_HELP =
   "`await genesys.sleep(ms)` waits up to 5000 ms, for polling async jobs (analytics details jobs, audit queries, flow jobs). " +
   "`await genesys.fetchSigned(url)` GETs a presigned URL that a response earlier in the same run returned verbatim (Genesys or S3 host, no token sent); it resolves to `{ status, contentType, text }` or `{ ..., base64 }` for binary, up to 5 MB. " +
   "Examples: downloadUrl of GET /api/v2/flows/export/jobs/{jobId}, downloadURI of a data table export job, url of GET /api/v2/downloads/{id} with query issueRedirect=false (contact list export uri and script export url point there). " +
+  "`await genesys.handle(url)` turns such a download URL into an opaque handle (valid 15 min, for you only) that execute_write's genesys.transfer can read in a later run, in another org. " +
   "Up to 100 calls per run (fetchSigned and each page count), 55 s, a 100 KB result: cut large data such as Architect flow configurations down in code and return only what is needed. " +
   "A secret ref from request_secret goes in a body or query as `{ \"$secret\": \"<ref>\" }`.";
 
@@ -89,6 +90,11 @@ const WRITE_HELP =
   "uploadURI of POST /api/v2/flows/datatables/{id}/import/jobs (CSV), url of POST /api/v2/knowledge/documentuploads. " +
   "File uploads to /uploads/v2/... (e.g. /uploads/v2/scripter, /uploads/v2/contactlist, a prompt resource's uploadUri path and query): " +
   "`genesys.request({ method: 'POST', path, query, form: { file: { filename, contentType, text | base64, field? }, fields: { ... } } })`, up to 1 MB. " +
+  "`await genesys.transfer({ from, to, headers, method })` streams a file server-side from a download URL to an upload URL (PUT by default, up to 50 MB unless configured), so the bytes never enter the sandbox; " +
+  "both URLs must come from responses in this run, or from is a handle; headers passes x-amz-* and content-md5; it resolves to `{ status, bytes }`. " +
+  "A run acts in one org only, so copying between orgs takes two runs. Example, an Architect flow from DEV to PROD: run 1 in DEV POSTs /api/v2/flows/export/jobs (a write in the catalog, so execute_write; execute can read a job already started), " +
+  "polls GET /api/v2/flows/export/jobs/{jobId} until downloadUrl is set, and returns genesys.handle(downloadUrl); run 2 in PROD (execute_write) POSTs /api/v2/flows/jobs, " +
+  "then transfer({ from: handle, to: presignedUrl, headers }) and polls GET /api/v2/flows/jobs/{jobId}. Data tables the same way: downloadURI of the export job, uploadURI with uploadHeaders of the import job. " +
   "Writes that change roles, grants, OAuth clients, trusts, credentials, passwords, identity providers or org security settings are always refused.";
 
 export function registerTools(server: McpServer): void {

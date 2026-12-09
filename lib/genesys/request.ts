@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { findRegion, type Region } from "@/lib/regions";
+import { seal, unseal } from "@/lib/seal";
 import type { AccessClaims } from "@/lib/session";
 
 export type OperationMatch = { operationId: string; readOnly: boolean; template: string };
@@ -7,6 +8,7 @@ export type MatchOperation = (method: string, path: string) => OperationMatch | 
 
 export type GenesysResponse = { status: number; body: unknown; headers: Record<string, string> };
 export type SignedResponse = { status: number; contentType: string; text?: string; base64?: string };
+export type TransferResponse = { status: number; bytes: number };
 
 export type CallLogEntry = {
   method: string;
@@ -28,10 +30,15 @@ export type AuditLine = {
   userId: string;
   homeOrgId: string;
   orgId: string;
-  kind: "request" | "upload" | "fetchSigned";
+  kind: "request" | "upload" | "fetchSigned" | "transfer" | "handle";
   method: string | null;
   path?: string | null;
   host?: string | null;
+  /** transfer: the hosts read from and written to, the org the source belongs to, and the bytes moved. */
+  fromHost?: string | null;
+  toHost?: string | null;
+  sourceOrgId?: string | null;
+  bytes?: number | null;
   status: number | null;
   durationMs: number;
   refused?: true;
@@ -41,6 +48,8 @@ export type AuditLine = {
 export type GenesysRequester = {
   request(input: unknown): Promise<GenesysResponse>;
   fetchSigned(input: unknown): Promise<SignedResponse>;
+  transfer(input: unknown): Promise<TransferResponse>;
+  handle(input: unknown): Promise<string>;
   readonly calls: readonly CallLogEntry[];
 };
 
@@ -57,6 +66,9 @@ export const REQUEST_LIMITS = {
   maxResponseBytes: 5 * 1024 * 1024,
   maxSignedUrlLength: 4096,
   maxSeenUrls: 5_000,
+  transferMaxBytes: 50 * 1024 * 1024,
+  transferTimeoutMs: 50_000,
+  handleTtlSeconds: 15 * 60,
   timeoutMs: 20_000,
   maxRetries: 2,
   maxRetryAfterMs: 5_000,
@@ -88,6 +100,8 @@ export const WRITE_DENYLIST = [
 const RETRYABLE_STATUS = new Set([429, 503]);
 const SAFE_RESPONSE_HEADERS = ["content-type", "inin-correlation-id", "retry-after"] as const;
 const UPLOAD_PREFIX = "/uploads/v2/";
+/** What genesys.handle returns: a sealed source URL for genesys.transfer in a later run. */
+export const HANDLE_PREFIX = "gctransfer.";
 
 /** An error whose message is safe to show to the sandboxed code and the agent. reason is a short code for the audit log. */
 export class GenesysRequestError extends Error {
@@ -156,9 +170,41 @@ const SignedInput = z
   })
   .strict();
 
+const TransferInput = z
+  .object({
+    from: z.string().min(1).max(16_384),
+    to: z.string().min(1).max(REQUEST_LIMITS.maxSignedUrlLength),
+    method: z
+      .string()
+      .transform((m) => m.toUpperCase())
+      .pipe(z.enum(["PUT", "POST"]))
+      .optional(),
+    contentType: SignedInput.shape.contentType,
+    headers: SignedInput.shape.headers,
+  })
+  .strict();
+
+const HandleInput = z.object({ url: z.string().min(1).max(REQUEST_LIMITS.maxSignedUrlLength) }).strict();
+
+/** What a transfer handle seals: who may use it, the org and region the URL came from, and the URL. */
+type SealedHandle = { sub: string; home: string; src: string; reg: string; u: string };
+
 type ValidInput = z.infer<typeof RequestInput>;
 type ValidForm = z.infer<typeof FormInput>;
 type Line = Partial<AuditLine> & { sent?: boolean };
+
+/** When a presigned URL stops working, in Unix seconds, if it says so: S3 v4 (X-Amz-Date + X-Amz-Expires) or v2 (Expires). */
+export function signedUrlExpiry(url: URL): number | null {
+  const date = /^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})Z$/.exec(url.searchParams.get("X-Amz-Date") ?? "");
+  const expires = url.searchParams.get("X-Amz-Expires");
+  if (date && expires && /^\d{1,7}$/.test(expires)) {
+    const [, y, mo, d, h, mi, se] = date.map(Number) as number[];
+    return Date.UTC(y!, mo! - 1, d!, h!, mi!, se!) / 1000 + Number(expires);
+  }
+  const v2 = url.searchParams.get("Expires");
+  if (v2 && /^\d{9,11}$/.test(v2)) return Number(v2);
+  return null;
+}
 
 // RFC 3986 pchar without the percent sign, plus "/" as the segment separator.
 const PATH_CHARS = /^[A-Za-z0-9\-._~!$&'()*+,;=:@/%]+$/;
@@ -440,6 +486,19 @@ function createLimiter(max: number) {
 
 const PASSED_SIGNED_HEADER = /^(x-amz-[a-z0-9-]+|content-md5)$/;
 
+function signedHeaders(what: string, extra: Record<string, string> | undefined, contentType: string | undefined): Record<string, string> {
+  const headers: Record<string, string> = {};
+  for (const [name, value] of Object.entries(extra ?? {})) {
+    const lower = name.toLowerCase();
+    if (!PASSED_SIGNED_HEADER.test(lower)) {
+      fail(`${what}: header ${name.slice(0, 100)} is not passed; only x-amz-* and content-md5 are`, "header_not_allowed");
+    }
+    headers[lower] = value;
+  }
+  if (contentType) headers["content-type"] = contentType;
+  return headers;
+}
+
 export function createGenesysRequester(opts: {
   session: AccessClaims;
   mode: "read" | "write";
@@ -454,6 +513,10 @@ export function createGenesysRequester(opts: {
   pathWords?: ReadonlySet<string>;
   /** Who the run acts for. Without it no audit line is written. */
   audit?: { context: AuditContext; write?: (line: string) => void };
+  /** Seals and opens transfer handles, bound to this person and home org. Without it genesys.handle and handles in transfer fail. */
+  handles?: { keys: Uint8Array[]; userId: string; homeOrgId: string };
+  /** The most bytes one transfer moves (TRANSFER_MAX_MB). */
+  transferMaxBytes?: number;
 }): GenesysRequester {
   const { session, mode, matchOperation } = opts;
   const fetchImpl = opts.fetchImpl ?? fetch;
@@ -462,6 +525,7 @@ export function createGenesysRequester(opts: {
   const words = opts.pathWords ?? new Set<string>();
   const calls: CallLogEntry[] = [];
   const seenUrls = new Set<string>();
+  const transferMax = opts.transferMaxBytes ?? REQUEST_LIMITS.transferMaxBytes;
   let started = 0;
 
   function region(): Region {
@@ -490,7 +554,11 @@ export function createGenesysRequester(opts: {
       orgId: session.orgId,
       kind,
       method: line.method ?? null,
-      ...(kind === "fetchSigned" ? { host: line.host ?? null } : { path: line.path ?? null }),
+      ...(kind === "transfer"
+        ? { fromHost: line.fromHost ?? null, toHost: line.toHost ?? null, sourceOrgId: line.sourceOrgId ?? null, bytes: line.bytes ?? null }
+        : kind === "fetchSigned" || kind === "handle"
+          ? { host: line.host ?? null }
+          : { path: line.path ?? null }),
       status: line.status ?? null,
       durationMs,
       ...(line.refused ? { refused: true as const, reason: line.reason } : {}),
@@ -603,6 +671,151 @@ export function createGenesysRequester(opts: {
     }
   }
 
+  /** A URL a Genesys response gave earlier in this run, on a Genesys host of the region or S3. note gets the host before any check. */
+  function seenSignedUrl(what: string, field: string, raw: string, note: (host: string) => void): URL {
+    const url = signedUrl(what, field, raw, region(), note);
+    if (!seenUrls.has(raw)) {
+      fail(`${what}: this ${field} did not appear in a Genesys Cloud API response earlier in this run. Pass the exact string the API returned.`, "url_not_seen");
+    }
+    return url;
+  }
+
+  function handleOwner() {
+    if (!opts.handles) fail("Transfer handles are not available here.", "no_handles");
+    return opts.handles;
+  }
+
+  async function makeHandle(input: unknown, line: Line): Promise<string> {
+    const parsed = HandleInput.safeParse(input);
+    if (!parsed.success) fail(`Invalid genesys.handle input (${issues(parsed.error)}). Expected handle(url).`, "invalid_input");
+    line.method = "GET";
+    const url = seenSignedUrl("handle", "url", parsed.data.url, (host) => (line.host = host));
+    const owner = handleOwner();
+    const now = Math.floor(Date.now() / 1000);
+    const urlExpiry = signedUrlExpiry(url);
+    const ttl = Math.min(REQUEST_LIMITS.handleTtlSeconds, urlExpiry === null ? Infinity : urlExpiry - now);
+    if (ttl <= 0) fail("handle: this url has already expired; start the export again.", "expired");
+    const payload: SealedHandle = { sub: owner.userId, home: owner.homeOrgId, src: session.orgId, reg: session.region, u: parsed.data.url };
+    return HANDLE_PREFIX + (await seal(owner.keys, "transfer", payload, ttl));
+  }
+
+  async function openHandle(handle: string): Promise<{ url: URL; sourceOrgId: string; region: Region }> {
+    const owner = handleOwner();
+    const p = await unseal<SealedHandle>(owner.keys, "transfer", handle.slice(HANDLE_PREFIX.length));
+    if (!p || [p.sub, p.home, p.src, p.reg, p.u].some((v) => typeof v !== "string")) {
+      fail("transfer: the handle is invalid or has expired (a handle works for 15 minutes); make a new one with genesys.handle.", "handle_invalid");
+    }
+    if (p.sub !== owner.userId || p.home !== owner.homeOrgId) fail("transfer: this handle was made by another person or home org.", "handle_other_owner");
+    const r = findRegion(p.reg);
+    if (!r) fail("transfer: the handle names an unknown region.", "handle_invalid");
+    return { url: signedUrl("transfer", "from", p.u, r, () => {}), sourceOrgId: p.src, region: r };
+  }
+
+  async function sendTransfer(input: unknown, line: Line): Promise<TransferResponse> {
+    const parsed = TransferInput.safeParse(input);
+    if (!parsed.success) {
+      fail(`Invalid genesys.transfer input (${issues(parsed.error)}). Expected { from: url | handle, to: url, method?, headers?, contentType? }.`, "invalid_input");
+    }
+    const { from, to: rawTo, contentType, headers: extra } = parsed.data;
+    const method = parsed.data.method ?? "PUT";
+    line.method = method;
+    line.sourceOrgId = session.orgId;
+    if (mode === "read") fail("transfer writes a file; it is allowed only in execute_write.", "read_only");
+
+    let source: URL;
+    if (from.startsWith(HANDLE_PREFIX)) {
+      const opened = await openHandle(from);
+      source = opened.url;
+      line.sourceOrgId = opened.sourceOrgId;
+    } else {
+      source = seenSignedUrl("transfer", "from", from, () => {});
+    }
+    line.fromHost = source.hostname.toLowerCase();
+    const target = seenSignedUrl("transfer", "to", rawTo, (host) => (line.toHost = host));
+    const headers = signedHeaders("transfer", extra, contentType);
+
+    start(line);
+    const entry: CallLogEntry = { method, path: `${line.fromHost} -> ${line.toHost}`, operationId: "transfer", status: null, attempts: 1, durationMs: 0 };
+    calls.push(entry);
+    const t0 = performance.now();
+    const capMessage = `transfer: the file is larger than ${transferMax / 1024 / 1024} MB, the most one transfer moves (TRANSFER_MAX_MB).`;
+    try {
+      return await limit(async () => {
+        const timeout = AbortSignal.timeout(REQUEST_LIMITS.transferTimeoutMs);
+        const signal = opts.signal ? AbortSignal.any([opts.signal, timeout]) : timeout;
+        let got: Response;
+        try {
+          got = await fetchImpl(source, { method: "GET", headers: {}, redirect: "error", signal, cache: "no-store", credentials: "omit" });
+        } catch (error) {
+          fail(describeFetchError(error, source.hostname));
+        }
+        if (!got.ok) {
+          await got.body?.cancel().catch(() => {});
+          fail(`transfer: the source answered ${got.status}; its URL may have expired.`, "source_failed");
+        }
+        const declared = Number(got.headers.get("content-length") ?? NaN);
+        const length = Number.isSafeInteger(declared) && declared >= 0 ? declared : null;
+        if (length !== null && length > transferMax) {
+          await got.body?.cancel().catch(() => {});
+          fail(capMessage, "too_large");
+        }
+        if (length !== null) headers["content-length"] = String(length);
+
+        // Pulled one chunk at a time, only when the upload asks for more: nothing is read ahead or kept.
+        const reader = got.body?.getReader();
+        let bytes = 0;
+        let overCap = false;
+        const body = new ReadableStream<Uint8Array>(
+          {
+            async pull(controller) {
+              const next = reader ? await reader.read() : { done: true as const, value: undefined };
+              if (next.done) return controller.close();
+              bytes += next.value.byteLength;
+              if (bytes > transferMax) {
+                overCap = true;
+                await reader?.cancel().catch(() => {});
+                return controller.error(new GenesysRequestError(capMessage, "too_large"));
+              }
+              controller.enqueue(next.value);
+            },
+            cancel: (reason) => reader?.cancel(reason).catch(() => {}),
+          },
+          { highWaterMark: 0 },
+        );
+
+        let put: Response;
+        try {
+          put = await fetchImpl(target, {
+            method,
+            headers,
+            body,
+            duplex: "half",
+            redirect: "error",
+            signal,
+            cache: "no-store",
+            credentials: "omit",
+          } as RequestInit);
+        } catch (error) {
+          await reader?.cancel().catch(() => {});
+          if (overCap) fail(capMessage, "too_large");
+          fail(describeFetchError(error, target.hostname));
+        } finally {
+          line.bytes = bytes;
+        }
+        await put.body?.cancel().catch(() => {});
+        await reader?.cancel().catch(() => {});
+        if (overCap) fail(capMessage, "too_large");
+        entry.status = line.status = put.status;
+        return { status: put.status, bytes };
+      });
+    } catch (error) {
+      entry.error = error instanceof GenesysRequestError ? error.message : "request failed";
+      throw error;
+    } finally {
+      entry.durationMs = Math.round(performance.now() - t0);
+    }
+  }
+
   async function sendSigned(input: unknown, line: Line): Promise<SignedResponse> {
     const parsed = SignedInput.safeParse(input);
     if (!parsed.success) {
@@ -611,33 +824,12 @@ export function createGenesysRequester(opts: {
     const { url: raw, body, bodyBase64, contentType, headers: extra } = parsed.data;
     const method = parsed.data.method ?? "GET";
     line.method = method;
-    let url: URL;
-    try {
-      url = new URL(raw);
-    } catch {
-      fail("fetchSigned: url is not a URL", "invalid_url");
-    }
-    line.host = url.hostname.toLowerCase();
-    if (url.protocol !== "https:" || url.username || url.password || url.port) fail("fetchSigned: the url must be plain https, with no port or user", "invalid_url");
-    if (!isSignedUrlHost(url.hostname, [region()])) {
-      fail(`fetchSigned: ${url.hostname} is neither a Genesys Cloud host of this region nor an AWS S3 host.`, "host_not_allowed");
-    }
-    if (!seenUrls.has(raw)) {
-      fail("fetchSigned: this url did not appear in a Genesys Cloud API response earlier in this run. Pass the exact string the API returned.", "url_not_seen");
-    }
+    const url = seenSignedUrl("fetchSigned", "url", raw, (host) => (line.host = host));
     if (mode === "read" && method !== "GET") fail(`fetchSigned: ${method} sends a file; it is allowed only in execute_write.`, "read_only");
     if (method === "GET" && (body !== undefined || bodyBase64 !== undefined)) fail("fetchSigned: a GET has no body");
     if (body !== undefined && bodyBase64 !== undefined) fail("fetchSigned: give body or bodyBase64, not both");
 
-    const headers: Record<string, string> = {};
-    for (const [name, value] of Object.entries(extra ?? {})) {
-      const lower = name.toLowerCase();
-      if (!PASSED_SIGNED_HEADER.test(lower)) {
-        fail(`fetchSigned: header ${name.slice(0, 100)} is not passed; only x-amz-* and content-md5 are`, "header_not_allowed");
-      }
-      headers[lower] = value;
-    }
-    if (contentType) headers["content-type"] = contentType;
+    const headers = signedHeaders("fetchSigned", extra, contentType);
     const payload = method === "GET" ? undefined : fileBytes(body, bodyBase64, "the body");
 
     start(line);
@@ -684,7 +876,25 @@ export function createGenesysRequester(opts: {
     calls,
     request: (input: unknown) => safely(() => audited(isUpload(input) ? "upload" : "request", (line) => send(input, line))),
     fetchSigned: (input: unknown) => safely(() => audited("fetchSigned", (line) => sendSigned(input, line))),
+    transfer: (input: unknown) => safely(() => audited("transfer", (line) => sendTransfer(input, line))),
+    handle: (input: unknown) => safely(() => audited("handle", (line) => makeHandle(input, line))),
   };
+}
+
+/** A plain https URL on a Genesys host of the region or on S3. note gets the host before the host check. */
+function signedUrl(what: string, field: string, raw: string, region: Region, note: (host: string) => void): URL {
+  let url: URL;
+  try {
+    url = new URL(raw);
+  } catch {
+    fail(`${what}: ${field} is not a URL`, "invalid_url");
+  }
+  note(url.hostname.toLowerCase());
+  if (url.protocol !== "https:" || url.username || url.password || url.port) fail(`${what}: the ${field} must be plain https, with no port or user`, "invalid_url");
+  if (!isSignedUrlHost(url.hostname, [region])) {
+    fail(`${what}: ${url.hostname} is neither a Genesys Cloud host of this region nor an AWS S3 host.`, "host_not_allowed");
+  }
+  return url;
 }
 
 function isUpload(input: unknown): boolean {
