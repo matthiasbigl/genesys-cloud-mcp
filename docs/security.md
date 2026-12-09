@@ -4,7 +4,10 @@ The threat model, what protects against each threat, and the residual risks are 
 
 - **Sign-in** is your Genesys login. `ALLOWED_EMAILS` and `ALLOWED_ORG_IDS` are checked at sign-in, on every token refresh and on every MCP request.
 - **Rights** are your own Genesys role in the org, narrowed by the OAuth client's scopes. In a partner org they are the roles that org granted yours.
-- **Code** runs in a fresh QuickJS WASM sandbox per call, with no network, no file system and no token. `genesys.request()` is its only way out.
+- **Code** runs in a fresh QuickJS WASM sandbox per call, with no network, no file system and no token. `genesys.request()` is its way out, plus `genesys.fetchSigned()` for presigned URLs a Genesys response gave in the same run, which never carries a token.
+- **Writes that change rights** (roles, grants, OAuth clients, org trusts, credentials, passwords, identity providers, org security settings) are refused in the bridge, even in `execute_write`. `WRITE_DENY_EXTRA` adds paths; nothing removes the built-in ones.
+- **Audit log**: one JSON line per call in the server log, with the user id, org ids, method, path template (ids as `:id`), status and time. It holds no bodies, query strings, headers, tokens, signed URLs or personal data.
+- **No masking** of what the agent reads: it sees Genesys data as your roles allow, customer data included. Only the audit log is kept free of personal data.
 - **State**: none on the server. Client ids, codes, tokens and secret references are AES-256-GCM sealed into what the client holds.
 - **Secrets** are typed on this server's page; the agent handles a sealed reference only, and the value is redacted from everything it sees.
 

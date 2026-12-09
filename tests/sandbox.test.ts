@@ -100,7 +100,7 @@ describe("runInSandbox", () => {
        const results = await Promise.all(ps); return [results.filter((r) => r === "ok").length, results[249]]`,
       { request },
     );
-    expect(many.value).toEqual([200, "genesys.request: called more than 200 times in one run"]);
+    expect(many.value).toEqual([100, "genesys.request: more than 100 calls in one run"]);
     const total = await run(
       `const s = "x".repeat(1024 * 1024); const out = []; for (let i = 0; i < 10; i++) { try { await genesys.request({ body: s }); out.push("ok") } catch (e) { out.push(e.message) } } return out`,
       { request },
@@ -217,7 +217,7 @@ describe("runInSandbox", () => {
       Deno: "undefined",
       Bun: "undefined",
       globalThisProcess: "undefined",
-      genesysKeys: ["request"],
+      genesysKeys: ["request", "fetchSigned", "paginate", "sleep"],
       consoleKeys: ["debug", "error", "info", "log", "warn"],
     });
   });

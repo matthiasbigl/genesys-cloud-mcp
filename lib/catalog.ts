@@ -378,3 +378,13 @@ function moreSpecific(a: Template, b: Template): boolean {
   }
   return false;
 }
+
+let pathWordSet: Set<string> | undefined;
+
+/** Every fixed path segment of the catalog ("api", "users", "search"), never a parameter. */
+export function pathWords(): ReadonlySet<string> {
+  if (pathWordSet) return pathWordSet;
+  pathWordSet = new Set(["uploads", "scripter", "contactlist"]);
+  for (const op of load().ops) for (const s of op.path.split("/")) if (s && !s.startsWith("{")) pathWordSet.add(s);
+  return pathWordSet;
+}

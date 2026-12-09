@@ -16,6 +16,8 @@ export type Config = {
   trustedOrgs: boolean;
   /** Lifetime of a sealed secret reference (SECRET_TTL_SECONDS). */
   secretTtlSeconds: number;
+  /** Write prefixes refused on top of the built-in denylist (WRITE_DENY_EXTRA). */
+  writeDenyExtra: readonly string[];
 };
 
 const SECRET_TTL_DEFAULT = 24 * 3600;
@@ -30,6 +32,14 @@ function secretTtl(raw: string | undefined): number {
 }
 
 export class ConfigError extends Error {}
+
+function denyExtra(raw: string | undefined): string[] {
+  const prefixes = list(raw);
+  for (const p of prefixes) {
+    if (!/^\/(api|uploads)\/v2\/[^?#]*$/.test(p)) throw new ConfigError(`WRITE_DENY_EXTRA: ${p} must start with /api/v2/ or /uploads/v2/`);
+  }
+  return prefixes.map((p) => p.toLowerCase());
+}
 
 export type GenesysClient = { id: string; secret: string };
 
@@ -132,6 +142,7 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
     writesEnabled: (env.ENABLE_WRITES ?? "true").trim().toLowerCase() !== "false",
     trustedOrgs: !/^(off|false|0|no)$/i.test((env.TRUSTED_ORGS ?? "").trim()),
     secretTtlSeconds: secretTtl(env.SECRET_TTL_SECONDS),
+    writeDenyExtra: denyExtra(env.WRITE_DENY_EXTRA),
   };
 }
 

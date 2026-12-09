@@ -38,6 +38,7 @@ Region ids: `mypurecloud.de` (EU, Frankfurt), `mypurecloud.ie` (EU, Ireland), `e
 |---|---|---|
 | `ENABLE_WRITES` | `true` | `false` removes `execute_write`. Any other value keeps it |
 | `SECRET_TTL_SECONDS` | `86400` | How long a secret reference works: a whole number from 60 to 2,592,000 (30 days) |
+| `WRITE_DENY_EXTRA` | none | Path prefixes no write may touch, comma separated, on top of the built-in list ([security](../SECURITY.md)). Each starts with `/api/v2/` or `/uploads/v2/`; `*` stands for one segment, e.g. `/api/v2/users/*/queues`. Compared without case. There is no way to turn the built-in list off |
 
 ## Keys
 
@@ -67,4 +68,8 @@ cursor://anysphere.cursor-retrieval/oauth/
 
 ## Fixed in code
 
-These are not settings: an access token lives at most 1 hour, a sign-in at most 30 days, an authorization code 60 seconds, a sign-in in progress 10 minutes, a secret link 10 minutes. Functions run in Frankfurt (`fra1`, in `vercel.json`).
+These are not settings: a run gets 55 seconds and 100 calls, `genesys.sleep` waits at most 5 seconds, uploads are at most 1 MB and responses 5 MB; an access token lives at most 1 hour, a sign-in at most 30 days, an authorization code 60 seconds, a sign-in in progress 10 minutes, a secret link 10 minutes. Functions run in Frankfurt (`fra1`, in `vercel.json`).
+
+## Audit log
+
+Not a setting either: every `genesys.request`, upload and `genesys.fetchSigned` writes one JSON line with `console.log`, so it lands in Vercel's runtime logs (or your host's stdout). Fields: `time`, `tool`, `userId`, `homeOrgId`, `orgId` (the org acted in), `kind` (`request`, `upload`, `fetchSigned`), `method`, `path` (the catalog template, ids as `:id`) or `host` (fetchSigned), `status`, `durationMs`, and `refused` with a `reason` code when the bridge stopped the call. Keep the logs as long as your audit needs; Vercel's own retention is short on the Hobby plan.

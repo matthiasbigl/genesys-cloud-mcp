@@ -1,5 +1,6 @@
-import { matchOperation as catalogMatch } from "@/lib/catalog";
-import { createGenesysRequester, type MatchOperation } from "@/lib/genesys/request";
+import { matchOperation as catalogMatch, pathWords } from "@/lib/catalog";
+import { config } from "@/lib/config";
+import { type AuditContext, createGenesysRequester, type MatchOperation } from "@/lib/genesys/request";
 import { runInSandbox } from "@/lib/sandbox";
 import { redactSecrets, resolveSecretRefs } from "@/lib/secrets/resolve";
 import type { AccessClaims } from "@/lib/session";
@@ -43,9 +44,18 @@ export type ExecuteOutcome = {
   durationMs: number;
 };
 
-export async function executeCode(session: AccessClaims, code: string, mode: "read" | "write"): Promise<ExecuteOutcome> {
+/** audit names the tool and the person; without it the run writes no audit lines. */
+export async function executeCode(session: AccessClaims, code: string, mode: "read" | "write", audit?: AuditContext): Promise<ExecuteOutcome> {
   const abort = new AbortController();
-  const requester = createGenesysRequester({ session, mode, matchOperation, signal: abort.signal });
+  const requester = createGenesysRequester({
+    session,
+    mode,
+    matchOperation,
+    signal: abort.signal,
+    denyExtra: config().writeDenyExtra,
+    pathWords: pathWords(),
+    audit: audit && { context: audit },
+  });
   const usedSecrets: string[] = [];
 
   // Every response after the first secret is redacted, so code cannot write a secret
@@ -61,7 +71,16 @@ export async function executeCode(session: AccessClaims, code: string, mode: "re
     }
   };
 
-  const result = await runInSandbox({ code, request }).finally(() => abort.abort());
+  const fetchSigned = async (input: unknown): Promise<unknown> => {
+    try {
+      const response = await requester.fetchSigned(input);
+      return usedSecrets.length ? redactValue(response, usedSecrets) : response;
+    } catch (e) {
+      throw new Error(redactSecrets(e instanceof Error ? e.message : String(e), usedSecrets));
+    }
+  };
+
+  const result = await runInSandbox({ code, request, fetchSigned }).finally(() => abort.abort());
   const redact = (s: string) => (usedSecrets.length ? redactSecrets(s, usedSecrets) : s);
   return {
     ok: result.ok,

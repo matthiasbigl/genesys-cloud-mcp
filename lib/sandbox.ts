@@ -11,7 +11,7 @@ import {
 export type SandboxResult = { ok: boolean; value?: unknown; error?: string; logs: string[]; durationMs: number };
 
 export const SANDBOX_LIMITS = {
-  timeoutMs: 30_000,
+  timeoutMs: 55_000,
   memoryBytes: 64 * 1024 * 1024,
   maxStackBytes: 256 * 1024,
   maxLogLines: 200,
@@ -19,7 +19,8 @@ export const SANDBOX_LIMITS = {
   maxResultChars: 100 * 1024,
   maxRequestInputChars: 1.5 * 1024 * 1024,
   maxRequestInputCharsPerRun: 8 * 1024 * 1024,
-  maxRequestCallsPerRun: 200,
+  maxRequestCallsPerRun: 100,
+  maxSleepMs: 5_000,
   maxErrorChars: 2_000,
 } as const;
 
@@ -36,9 +37,10 @@ const VARIANT = newVariant(RELEASE_SYNC, {
 /**
  * Runs inside the guest before the agent's code. It closes over pristine builtins, so the agent
  * replacing JSON or Error later changes nothing here, and keeps the two host functions out of
- * reach: the guest only ever sees the frozen `genesys` and `console` objects.
+ * reach: the guest only ever sees the frozen `genesys` and `console` objects. paginate and its
+ * helpers run in the guest on top of request, so every page is an ordinary, counted call.
  */
-const PRELUDE = String.raw`(function (hostRequest, hostLog, maxResultChars, maxLogChars) {
+const PRELUDE = String.raw`(function (hostCall, hostLog, maxResultChars, maxLogChars) {
   "use strict";
   const stringify = JSON.stringify;
   const parse = JSON.parse;
@@ -50,6 +52,15 @@ const PRELUDE = String.raw`(function (hostRequest, hostLog, maxResultChars, maxL
   const freeze = Object.freeze;
   const define = Object.defineProperty;
   const call = Function.prototype.call.bind(Function.prototype.call);
+  const isArray = Array.isArray;
+  const keys = Object.keys;
+  const assign = Object.assign;
+  const decode = decodeURIComponent;
+  const push = Function.prototype.call.bind(Array.prototype.push);
+  const split = Function.prototype.call.bind(String.prototype.split);
+  const indexOf = Function.prototype.call.bind(String.prototype.indexOf);
+  const slice = Function.prototype.call.bind(String.prototype.slice);
+  const replace = Function.prototype.call.bind(String.prototype.replace);
 
   function format(value) {
     if (typeof value === "string") return value;
@@ -68,23 +79,95 @@ const PRELUDE = String.raw`(function (hostRequest, hostLog, maxResultChars, maxL
       hostLog(level, line.length > maxLogChars ? line.slice(0, maxLogChars) : line);
     };
   }
-  const request = function request(input) {
+  function bridge(op, name, input) {
     let text;
     try {
       text = stringify(input);
     } catch (e) {
-      return PromiseCtor.reject(new TypeErrorCtor("genesys.request: input must be JSON-serializable"));
+      return PromiseCtor.reject(new TypeErrorCtor("genesys." + name + ": input must be JSON-serializable"));
     }
     let pending;
     try {
-      pending = hostRequest(text === undefined ? "null" : text);
+      pending = hostCall(op, text === undefined ? "null" : text);
     } catch (e) {
       return PromiseCtor.reject(e);
     }
     return call(then, pending, parse);
+  }
+  const request = function request(input) {
+    return bridge("request", "request", input);
+  };
+  const fetchSigned = function fetchSigned(url, options) {
+    const input = assign({}, options === undefined ? {} : options);
+    input.url = url;
+    return bridge("fetchSigned", "fetchSigned", input);
+  };
+  const sleep = function sleep(ms) {
+    return bridge("sleep", "sleep", ms);
+  };
+  // "/api/v2/x?a=1&b=2" (or a full URL) to { path, query }; repeated keys become arrays.
+  function splitUri(uri) {
+    const noOrigin = replace(StringCtor(uri), /^https?:\/\/[^/]+/, "");
+    const at = indexOf(noOrigin, "?");
+    const path = at < 0 ? noOrigin : slice(noOrigin, 0, at);
+    const query = {};
+    if (at >= 0) {
+      const pairs = split(slice(noOrigin, at + 1), "&");
+      for (let i = 0; i < pairs.length; i++) {
+        if (!pairs[i]) continue;
+        const eq = indexOf(pairs[i], "=");
+        const k = decode(replace(eq < 0 ? pairs[i] : slice(pairs[i], 0, eq), /\+/g, " "));
+        const v = eq < 0 ? "" : decode(replace(slice(pairs[i], eq + 1), /\+/g, " "));
+        if (query[k] === undefined) query[k] = v;
+        else if (isArray(query[k])) push(query[k], v);
+        else query[k] = [query[k], v];
+      }
+    }
+    return { path: path, query: query };
+  }
+  function itemsOf(body) {
+    if (body && isArray(body.entities)) return body.entities;
+    if (body && typeof body === "object") {
+      const names = keys(body);
+      for (let i = 0; i < names.length; i++) if (isArray(body[names[i]])) return body[names[i]];
+    }
+    return [];
+  }
+  const paginate = async function paginate(options) {
+    if (!options || typeof options.path !== "string") throw new TypeErrorCtor("genesys.paginate: pass { path, query?, maxItems? }");
+    const maxItems = options.maxItems === undefined ? 1000 : options.maxItems;
+    if (typeof maxItems !== "number" || !(maxItems > 0)) throw new TypeErrorCtor("genesys.paginate: maxItems must be a positive number");
+    let path = options.path;
+    let query = assign({}, options.query === undefined ? {} : options.query);
+    const items = [];
+    let lastCursor;
+    for (;;) {
+      const res = await request({ method: "GET", path: path, query: query });
+      if (res.status >= 400) {
+        const message = res.body && typeof res.body.message === "string" ? res.body.message : "";
+        throw new ErrorCtor("genesys.paginate: GET " + path + " answered " + res.status + (message ? ": " + message : ""));
+      }
+      const body = res.body;
+      const page = itemsOf(body);
+      for (let i = 0; i < page.length && items.length < maxItems; i++) push(items, page[i]);
+      if (items.length >= maxItems || page.length === 0 || !body) return items;
+      if (typeof body.cursor === "string" && body.cursor) {
+        if (body.cursor === lastCursor) return items;
+        lastCursor = body.cursor;
+        query = assign({}, query, { cursor: body.cursor });
+      } else if (typeof body.nextUri === "string" && body.nextUri) {
+        const next = splitUri(body.nextUri);
+        path = next.path;
+        query = next.query;
+      } else if (typeof body.pageNumber === "number" && typeof body.pageCount === "number" && body.pageNumber < body.pageCount) {
+        query = assign({}, query, { pageNumber: body.pageNumber + 1 });
+      } else {
+        return items;
+      }
+    }
   };
   const lock = (name, value) => define(globalThis, name, { value: freeze(value), writable: false, configurable: false, enumerable: false });
-  lock("genesys", { request });
+  lock("genesys", { request, fetchSigned, paginate, sleep });
   lock("console", { log: logger("log"), info: logger("info"), warn: logger("warn"), error: logger("error"), debug: logger("debug") });
 
   return function serialize(value) {
@@ -179,6 +262,8 @@ function describeGuestError(ctx: QuickJSContext, handle: QuickJSHandle): string 
 export async function runInSandbox(opts: {
   code: string;
   request: (input: unknown) => Promise<unknown>;
+  /** genesys.fetchSigned; without it the guest's calls fail. */
+  fetchSigned?: (input: unknown) => Promise<unknown>;
   timeoutMs?: number;
   memoryBytes?: number;
 }): Promise<SandboxResult> {
@@ -221,17 +306,32 @@ export async function runInSandbox(opts: {
 
   let requestCalls = 0;
   let requestInputChars = 0;
-  const hostRequest = vm.newFunction("request", (textHandle) => {
+  const ops: Record<string, (input: unknown) => Promise<unknown>> = {
+    request: opts.request,
+    fetchSigned: opts.fetchSigned ?? (async () => Promise.reject(new Error("fetchSigned is not available here"))),
+    sleep: async (ms: unknown) => {
+      if (typeof ms !== "number" || !Number.isFinite(ms) || ms < 0) throw new TypeError("genesys.sleep: pass a number of milliseconds");
+      if (ms > SANDBOX_LIMITS.maxSleepMs) throw new RangeError(`genesys.sleep: at most ${SANDBOX_LIMITS.maxSleepMs} ms per call`);
+      if (Date.now() + ms >= deadline) throw new RangeError("genesys.sleep: that would pass the run's time limit; return what you have");
+      await new Promise((resolve) => setTimeout(resolve, ms));
+      return null;
+    },
+  };
+
+  const hostRequest = vm.newFunction("call", (opHandle, textHandle) => {
+    const op = opHandle && vm.typeof(opHandle) === "string" ? vm.getString(opHandle) : "";
+    const fn = Object.hasOwn(ops, op) ? ops[op] : undefined;
+    const name = `genesys.${fn ? op : "request"}`;
     // Checked before the input is copied out of the guest: a guest loop that never yields would
     // otherwise pile up copies in host memory, where no QuickJS limit applies.
-    if (!textHandle || vm.typeof(textHandle) !== "string") throw new TypeError("genesys.request: invalid input");
+    if (!fn || !textHandle || vm.typeof(textHandle) !== "string") throw new TypeError(`${name}: invalid input`);
     const length = vm.getProp(textHandle, "length").consume((h) => vm.getNumber(h));
-    if (length > SANDBOX_LIMITS.maxRequestInputChars) throw new RangeError("genesys.request: input is too large");
-    if (++requestCalls > SANDBOX_LIMITS.maxRequestCallsPerRun) {
-      throw new RangeError(`genesys.request: called more than ${SANDBOX_LIMITS.maxRequestCallsPerRun} times in one run`);
+    if (length > SANDBOX_LIMITS.maxRequestInputChars) throw new RangeError(`${name}: input is too large`);
+    if (op !== "sleep" && ++requestCalls > SANDBOX_LIMITS.maxRequestCallsPerRun) {
+      throw new RangeError(`${name}: more than ${SANDBOX_LIMITS.maxRequestCallsPerRun} calls in one run`);
     }
     requestInputChars += length;
-    if (requestInputChars > SANDBOX_LIMITS.maxRequestInputCharsPerRun) throw new RangeError("genesys.request: too much input in one run");
+    if (requestInputChars > SANDBOX_LIMITS.maxRequestInputCharsPerRun) throw new RangeError(`${name}: too much input in one run`);
     const text = vm.getString(textHandle);
 
     const deferred = vm.newPromise();
@@ -249,7 +349,7 @@ export async function runInSandbox(opts: {
     };
     // Settled only asynchronously: the host function must hand back a live promise handle.
     const task = Promise.resolve()
-      .then(() => opts.request(JSON.parse(text)))
+      .then(() => fn(JSON.parse(text)))
       .then(
         (value) =>
           settle(() => {
