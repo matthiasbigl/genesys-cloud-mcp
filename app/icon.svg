@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="Genesys Cloud MCP">
+<rect width="64" height="64" rx="15" fill="#12161c"/>
+<g fill="none" stroke-width="5.2" stroke-linecap="round" stroke-linejoin="round" transform="translate(32 32) scale(.78) translate(-33.6 -32.6) rotate(-45 32 32)">
+<g stroke="#FF4F1F"><rect x="9" y="15" width="28" height="14" rx="7"/><circle cx="43" cy="10" r="5"/></g>
+<g stroke="#fff"><path d="M34 22H45a8.5 8.5 0 0 1 0 17H33"/><path d="M20 39H45a8.5 8.5 0 0 1 0 17H22a3 3 0 0 0-3 3v4"/></g>
+</g></svg>
