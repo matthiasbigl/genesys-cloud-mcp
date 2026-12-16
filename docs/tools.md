@@ -7,7 +7,7 @@ The agent does not get one tool per endpoint. It gets the Genesys Cloud Platform
 | `search` | `query`, `tag?`, `method?`, `readOnly?`, `limit?` | no |
 | `describe` | `operationId?`, `schema?`, `depth?` | no |
 | `execute` | `code`, `org?` | no |
-| `execute_write` | `code`, `org?` | yes |
+| `execute_write` | `code`, `org?`, `beforeState?` | yes |
 | `orgs` | none | no |
 | `whoami` | `org?` | no |
 | `ui_link` | `kind`, `id` (one or up to 50), `flowType?`, `org?` | no |
@@ -52,12 +52,13 @@ One operation by `operationId`: method, path, summary and description, tags, sco
 `code` is the body of an async JavaScript function, at most 50,000 characters; `return` the result. The main door out is:
 
 ```js
-const { status, body, headers } = await genesys.request({ method, path, query, body });
+const { status, body, headers } = await genesys.request({ method, path, query, body, headers });
 ```
 
 - `path` is a concrete `/api/v2/...` path, with ids filled in (or `/uploads/v2/...` for a file upload in `execute_write`). Encode ids and names with `encodeURIComponent`.
 - `query` is a flat object; a value can be a string, number, boolean or an array of up to 100 of them.
-- `headers` holds only `content-type`, `inin-correlation-id` and `retry-after`.
+- `headers` (optional) takes only `Accept`, `Accept-Language`, `If-Match`, `If-None-Match` and `Idempotency-Key`: `Accept` and the header parameters the spec declares that have nothing to do with sign-in. Any other header, `Authorization`, `Cookie`, `Host` and `X-Forwarded-*` among them, is refused before anything is sent. Without `Accept` the server asks for JSON. A data action's template is text, so `GET /api/v2/integrations/actions/{actionId}/templates/requesttemplate.vm` needs `headers: { Accept: "text/plain" }`; without it Genesys answers 406.
+- The response's `headers` holds only `content-type`, `inin-correlation-id`, `retry-after` and `etag`. A body that is not JSON (a template, an `.ics` calendar, an HTML error page) comes back as a string.
 - `console.log` (and `info`, `warn`, `error`, `debug`) lines come back under `Logs`.
 
 `execute` may call only operations the catalog marks read-only: GET, and POSTs with a `:readonly` scope on a query or search path. Anything else fails with a message naming the operation and pointing to `execute_write`. A path that is not in the catalog fails with `... is not a documented Genesys Cloud API operation`.
@@ -68,12 +69,14 @@ Limits per run: 55 s, 64 MB of memory, 100 calls (4 at a time), 20 s per call, 1
 
 ```js
 const queues = await genesys.paginate({ path: "/api/v2/routing/queues", query: { pageSize: 100 }, maxItems: 500 });
+const job = await genesys.waitFor({ path: `/api/v2/flows/export/jobs/${jobId}` });
 await genesys.sleep(2000);
-const file = await genesys.fetchSigned(job.body.downloadUrl);
+const file = await genesys.fetchSigned(job.downloadUrl);
 ```
 
 - `paginate({ path, query, maxItems })` GETs page after page and returns the items (`entities`, or the first list in the body) up to `maxItems` (default 1,000). It follows `cursor` in the body (sent back as the `cursor` query, as analytics job results and audit query results use it), then `nextUri`, then `pageNumber` below `pageCount`. Each page is a call. A page with status 400 or more throws.
-- `sleep(ms)` waits up to 5,000 ms per call, for polling async jobs (analytics details jobs, audit queries, flow jobs). It throws rather than run past the run's 55 s.
+- `waitFor({ path, query, done, intervalMs, timeoutMs })` GETs `path` every `intervalMs` (default 2,000, at most 5,000) until `done(body)` is true, and returns that body. Without `done` it stops when the body's `state` or `status` is a terminal one, in any case and with or without `_`: Complete, Completed, PartialCompleted, Success, Succeeded, Fulfilled, Finished, Failed, Failure, PartialFailure, ValidationFailed, Error, InternalError, Cancelled, Canceled, Aborted, Terminated, Stopped or Expired. These are the catalog's values for flow import, export and validate jobs, analytics and audit queries, and data table, recording, knowledge and bulk jobs. A script upload's status (`GET /api/v2/scripts/uploads/{uploadId}/status`, with `succeeded` and `message`) is done when `succeeded` is true or a `message` says why not. Pass `done` for anything else, such as a contact list's `importstatus`. Each poll is a call, and a status of 400 or more throws. It sleeps at most the time that is left, starts no poll past `timeoutMs` (without it, a second before the run's 55 s), and gives up on a poll still unanswered then; it throws naming the last state, so the code can return the job id and poll again in another run.
+- `sleep(ms)` waits up to 5,000 ms per call. It throws rather than run past the run's 55 s.
 - `handle(url)` seals a download URL that `fetchSigned` could GET into an opaque handle for `transfer` in a later run. See [moving a file between orgs](#moving-a-file-between-orgs).
 - `fetchSigned(url, { method, body, bodyBase64, contentType, headers })` fetches a presigned URL. The URL must have appeared, exactly as written, in a Genesys API response body earlier in the same run, and point at a Genesys host of the region or at AWS S3. No token or other credential header is sent; `headers` passes only `x-amz-*` and `content-md5`. It resolves to `{ status, contentType, text }`, or `base64` in place of `text` when the content is not UTF-8 text. 5 MB down, 1 MB up, each one a call. In `execute` it only GETs.
 
@@ -149,6 +152,16 @@ beforeState: what each PUT, PATCH and DELETE replaced, read by the server with a
 
 To roll back, Genesys needs the object's current `version` (optimistic locking), so GET it first and PUT the before state with that version. A deleted object cannot be brought back as it was: creating it again gives it a new id, and whatever pointed at the old id stays broken.
 
+For bulk changes, `execute_write` takes `beforeState`:
+
+| `beforeState` | Reads before each write | The block holds |
+|---|---|---|
+| `full` (the default) | a GET, counted as a call | each object as it was, up to 50 KB in all |
+| `summary` | a GET, counted as a call | `method`, `path`, `status` and the object's `version` and `name`, or `before` saying why there is none |
+| `off` | nothing | one line: `beforeState: off. The server read nothing before the N PUT, PATCH and DELETE call(s) in this run, so there is no rollback data.` |
+
+With `full` or `summary` each write costs two of the run's 100 calls, so 100 writes take two runs; with `off`, one. `summary` keeps the block small; it is no rollback. The choice is the agent's, as a tool input; the code cannot change it.
+
 Every call also writes one line to the server's audit log ([configuration](configuration.md#audit-log)). What the agent reads is not masked.
 
 ### Moving a file between orgs
@@ -159,20 +172,17 @@ An Architect flow from DEV to PROD. Run 1, in DEV. Starting an export job is a w
 
 ```js
 const { body: job } = await genesys.request({ method: "POST", path: "/api/v2/flows/export/jobs", body: { flows: [{ flow: { id: flowId } }] } });
-for (;;) {
-  const { body } = await genesys.request({ method: "GET", path: `/api/v2/flows/export/jobs/${job.id}` });
-  if (body.downloadUrl) return genesys.handle(body.downloadUrl);
-  if (body.status === "Failure") throw new Error("export failed");
-  await genesys.sleep(2000);
-}
+const done = await genesys.waitFor({ path: `/api/v2/flows/export/jobs/${job.id}` });
+if (done.status !== "Success") throw new Error(`export ${done.status}`);
+return genesys.handle(done.downloadUrl);
 ```
 
 Run 2, in PROD, with `execute_write`:
 
 ```js
 const { body: job } = await genesys.request({ method: "POST", path: "/api/v2/flows/jobs", body: {} });
-const sent = await genesys.transfer({ from: handle, to: job.presignedUrl, headers: job.headers });
-// then poll GET /api/v2/flows/jobs/{job.id} until the import is done
+await genesys.transfer({ from: handle, to: job.presignedUrl, headers: job.headers });
+return genesys.waitFor({ path: `/api/v2/flows/jobs/${job.id}` }); // the import job, once done
 ```
 
 Data tables work the same way: `downloadURI` of `GET /api/v2/flows/datatables/{id}/export/jobs/{jobId}` in the source org, `uploadURI` with `uploadHeaders` of `POST /api/v2/flows/datatables/{id}/import/jobs` in the target. The audit line of the transfer names the source org from the handle and the org it ran in.
@@ -221,6 +231,13 @@ Result:
 
 Filter and count in the code, so only the answer comes back. A failed run ends with `Error: <message>` in place of `Result`, and the tool result is marked as an error.
 
+### Notes
+
+A `Note:` line after `API calls` explains an answer that its status alone does not. The code still gets the response as it came.
+
+- A call with the person's token (a request or an upload) got 401: `Genesys rejected the sign-in for org <name> (expired or revoked). Reconnect the connector to sign in again.` Signed URLs carry no token, so a 401 from `fetchSigned` or `transfer` means an expired URL and gets no note.
+- In a customer org, an answer with the error code `upload.permissions`: `Through org trust you may only have group-level access; uploads need user-level permissions in the customer org. Ask the customer org's admin to grant them to the trustee user.`
+
 ## ui_link
 
 The address that opens an object in the Genesys Cloud web app (Admin, Architect or Scripter), so the agent hands the person a link instead of guessing one. The agent is told to give it whenever it tells the person about an object.
@@ -253,13 +270,15 @@ Links are on the region's apps host, `https://apps.<region>` (`apps.mypurecloud.
 
 ## orgs
 
-Lists the home org and every org that trusts it, collected at sign-in. With none, it says so and tells the agent to reconnect after a customer org authorizes yours.
+Lists the home org and every org that trusts it, collected at sign-in. With none, it says so and tells the agent to reconnect after a customer org authorizes yours. It checks each org's sign-in as `whoami` does, all at once; an org whose token Genesys refuses is marked `sign-in rejected`, one it could not check `sign-in not checked`, each with its line below the list.
 
 ## whoami
 
 ```
 Org: Contoso (org-contoso), region EU (Frankfurt), signed in as you@contoso.example
 ```
+
+It checks the sign-in with one `GET /api/v2/tokens/me?preserveIdleTTL=true`, which leaves the token's idle timeout as it was, and waits at most 15 s for it, retries included. When Genesys answers 401, it adds `Genesys rejected the sign-in for org <name> (expired or revoked). Reconnect the connector to sign in again.` and marks the result as an error. With no answer in time or a server error it says it could not check, not that the sign-in was rejected. `ui_link` says the same when its flow lookup gets 401.
 
 ## request_secret and inspect_secret_ref
 

@@ -37,11 +37,14 @@ const VARIANT = newVariant(RELEASE_SYNC, {
 /**
  * Runs inside the guest before the agent's code. It closes over pristine builtins, so the agent
  * replacing JSON or Error later changes nothing here, and keeps the two host functions out of
- * reach: the guest only ever sees the frozen `genesys` and `console` objects. paginate and its
- * helpers run in the guest on top of request, so every page is an ordinary, counted call.
+ * reach: the guest only ever sees the frozen `genesys` and `console` objects. paginate, waitFor and
+ * their helpers run in the guest on top of request and sleep, so every page and poll is an ordinary,
+ * counted call.
  */
-const PRELUDE = String.raw`(function (hostCall, hostLog, maxResultChars, maxLogChars) {
+const PRELUDE = String.raw`(function (hostCall, hostLog, maxResultChars, maxLogChars, maxSleepMs, deadline) {
   "use strict";
+  const now = Date.now;
+  const round = Math.round;
   const stringify = JSON.stringify;
   const parse = JSON.parse;
   const ErrorCtor = Error;
@@ -61,6 +64,7 @@ const PRELUDE = String.raw`(function (hostCall, hostLog, maxResultChars, maxLogC
   const indexOf = Function.prototype.call.bind(String.prototype.indexOf);
   const slice = Function.prototype.call.bind(String.prototype.slice);
   const replace = Function.prototype.call.bind(String.prototype.replace);
+  const toUpper = Function.prototype.call.bind(String.prototype.toUpperCase);
 
   function format(value) {
     if (typeof value === "string") return value;
@@ -111,6 +115,10 @@ const PRELUDE = String.raw`(function (hostCall, hostLog, maxResultChars, maxLogC
   const sleep = function sleep(ms) {
     return bridge("sleep", "sleep", ms);
   };
+  // A request the host gives up on at until (epoch ms): it resolves to null then, the call still counted.
+  function requestUntil(input, until) {
+    return bridge("requestUntil", "waitFor", { input: input, until: until });
+  }
   // "/api/v2/x?a=1&b=2" (or a full URL) to { path, query }; repeated keys become arrays.
   function splitUri(uri) {
     const noOrigin = replace(StringCtor(uri), /^https?:\/\/[^/]+/, "");
@@ -149,10 +157,7 @@ const PRELUDE = String.raw`(function (hostCall, hostLog, maxResultChars, maxLogC
     let lastCursor;
     for (;;) {
       const res = await request({ method: "GET", path: path, query: query });
-      if (res.status >= 400) {
-        const message = res.body && typeof res.body.message === "string" ? res.body.message : "";
-        throw new ErrorCtor("genesys.paginate: GET " + path + " answered " + res.status + (message ? ": " + message : ""));
-      }
+      if (res.status >= 400) throw failure(res, path, "paginate");
       const body = res.body;
       const page = itemsOf(body);
       for (let i = 0; i < page.length && items.length < maxItems; i++) push(items, page[i]);
@@ -172,8 +177,67 @@ const PRELUDE = String.raw`(function (hostCall, hostLog, maxResultChars, maxLogC
       }
     }
   };
+  function failure(res, path, who) {
+    const message = res.body && typeof res.body.message === "string" ? res.body.message : "";
+    return new ErrorCtor("genesys." + who + ": GET " + path + " answered " + res.status + (message ? ": " + message : ""));
+  }
+  // The state or status values that end a Genesys async job, upper case without _ or spaces: flow
+  // export and import jobs, analytics and audit queries, data table, recording, knowledge and bulk jobs.
+  const TERMINAL = freeze({
+    COMPLETE: true, COMPLETED: true, PARTIALCOMPLETED: true, SUCCESS: true, SUCCEEDED: true, FULFILLED: true, FINISHED: true,
+    FAILED: true, FAILURE: true, PARTIALFAILURE: true, VALIDATIONFAILED: true, ERROR: true, INTERNALERROR: true,
+    CANCELLED: true, CANCELED: true, ABORTED: true, TERMINATED: true, STOPPED: true, EXPIRED: true,
+  });
+  function stateOf(body) {
+    if (!body || typeof body !== "object") return undefined;
+    if (typeof body.state === "string") return body.state;
+    if (typeof body.status === "string") return body.status;
+    return undefined;
+  }
+  function finished(body) {
+    const state = stateOf(body);
+    if (state !== undefined) return TERMINAL[replace(toUpper(state), /[^A-Z]/g, "")] === true;
+    // A script upload's status: { succeeded, url, message }.
+    if (body && typeof body === "object" && typeof body.succeeded === "boolean") return body.succeeded || !!body.message;
+    return false;
+  }
+  const waitFor = async function waitFor(options) {
+    if (!options || typeof options.path !== "string") throw new TypeErrorCtor("genesys.waitFor: pass { path, query?, done?, intervalMs?, timeoutMs? }");
+    const done = options.done === undefined ? finished : options.done;
+    if (typeof done !== "function") throw new TypeErrorCtor("genesys.waitFor: done must be a function (body) => boolean");
+    const interval = options.intervalMs === undefined ? 2000 : options.intervalMs;
+    if (typeof interval !== "number" || !(interval >= 0 && interval <= maxSleepMs)) {
+      throw new TypeErrorCtor("genesys.waitFor: intervalMs must be a number from 0 to " + maxSleepMs);
+    }
+    const timeout = options.timeoutMs;
+    if (timeout !== undefined && (typeof timeout !== "number" || !(timeout > 0))) throw new TypeErrorCtor("genesys.waitFor: timeoutMs must be a positive number");
+    const started = now();
+    // A second is left to the code, to return what it has.
+    const stopAt = timeout === undefined || started + timeout > deadline - 1000 ? deadline - 1000 : started + timeout;
+    let polls = 0;
+    let last;
+    const notDone = function () {
+      const state = stateOf(last);
+      return new ErrorCtor(
+        "genesys.waitFor: GET " + options.path + " was not done after " + polls + " polls in " + StringCtor(round((now() - started) / 100) / 10) + " s" +
+          (state === undefined ? "" : " (last state " + state + ")") + ". Return the job id and poll again in another run.",
+      );
+    };
+    for (;;) {
+      if (now() >= stopAt) throw notDone();
+      const res = await requestUntil({ method: "GET", path: options.path, query: options.query }, stopAt);
+      if (res === null) throw notDone();
+      polls++;
+      if (res.status >= 400) throw failure(res, options.path, "waitFor");
+      last = res.body;
+      if (done(last)) return last;
+      const left = stopAt - now();
+      if (left <= 0) throw notDone();
+      await sleep(interval < left ? interval : left);
+    }
+  };
   const lock = (name, value) => define(globalThis, name, { value: freeze(value), writable: false, configurable: false, enumerable: false });
-  lock("genesys", { request, fetchSigned, transfer, handle, paginate, sleep });
+  lock("genesys", { request, fetchSigned, transfer, handle, paginate, waitFor, sleep });
   lock("console", { log: logger("log"), info: logger("info"), warn: logger("warn"), error: logger("error"), debug: logger("debug") });
 
   return function serialize(value) {
@@ -320,6 +384,22 @@ export async function runInSandbox(opts: {
     fetchSigned: opts.fetchSigned ?? (async () => Promise.reject(new Error("fetchSigned is not available here"))),
     transfer: opts.transfer ?? (async () => Promise.reject(new Error("transfer is not available here"))),
     handle: opts.handle ?? (async () => Promise.reject(new Error("handle is not available here"))),
+    requestUntil: async (input: unknown) => {
+      const { input: request, until } = (input ?? {}) as { input?: unknown; until?: unknown };
+      if (typeof until !== "number" || !Number.isFinite(until)) throw new TypeError("genesys.waitFor: invalid input");
+      const pending = opts.request(request);
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const late = new Promise<null>((resolve) => {
+        timer = setTimeout(() => resolve(null), Math.max(0, Math.min(until, deadline) - Date.now()));
+      });
+      // Past until the answer no longer matters; a late failure must not surface as an unhandled rejection.
+      pending.catch(() => {});
+      try {
+        return await Promise.race([pending, late]);
+      } finally {
+        clearTimeout(timer);
+      }
+    },
     sleep: async (ms: unknown) => {
       if (typeof ms !== "number" || !Number.isFinite(ms) || ms < 0) throw new TypeError("genesys.sleep: pass a number of milliseconds");
       if (ms > SANDBOX_LIMITS.maxSleepMs) throw new RangeError(`genesys.sleep: at most ${SANDBOX_LIMITS.maxSleepMs} ms per call`);
@@ -394,7 +474,11 @@ export async function runInSandbox(opts: {
     handles.push(limit);
     const logLimit = vm.newNumber(SANDBOX_LIMITS.maxLogChars);
     handles.push(logLimit);
-    const setup = vm.callFunction(preludeFn, vm.undefined, hostRequest, hostLog, limit, logLimit);
+    const sleepLimit = vm.newNumber(SANDBOX_LIMITS.maxSleepMs);
+    handles.push(sleepLimit);
+    const runDeadline = vm.newNumber(deadline);
+    handles.push(runDeadline);
+    const setup = vm.callFunction(preludeFn, vm.undefined, hostRequest, hostLog, limit, logLimit, sleepLimit, runDeadline);
     if (setup.error) {
       setup.error.dispose();
       throw new SandboxFailure("sandbox setup failed");

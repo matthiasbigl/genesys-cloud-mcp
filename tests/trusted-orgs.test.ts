@@ -45,6 +45,10 @@ let refreshStatus: Map<string, number>;
 let refreshLandsIn: Map<string, string>;
 /** Genesys token lifetime per org at sign-in, in seconds; 86400 otherwise. */
 let lifetime: Map<string, number>;
+/** Orgs whose token Genesys answers with 401 bad.credentials, as after an expiry or a revoke. */
+let rejectedOrgs: Set<string>;
+/** Orgs whose token check (GET /api/v2/tokens/me) answers 500. */
+let uncheckedOrgs: Set<string>;
 
 function trusteeFake(): void {
   genesys.extra = (url, init) => {
@@ -66,8 +70,14 @@ function trusteeFake(): void {
         ...(code && noRefreshToken.has(org) ? {} : { refresh_token: `grt-t-${org}:${n}` }),
       });
     }
+    if (url.hostname.startsWith("apps.") && url.pathname.startsWith("/uploads/v2/")) {
+      return Response.json({ message: "You are not allowed to upload", code: "upload.permissions", status: 403 }, { status: 403 });
+    }
     if (!url.hostname.startsWith("api.")) return undefined;
     const tok = auth.slice("Bearer ".length);
+    const tokenOrg = tok.startsWith("gat-t-") ? tok.slice(6).split(":")[0]! : "org-1";
+    if (rejectedOrgs.has(tokenOrg)) return Response.json({ message: "bad credentials", code: "bad.credentials", status: 401 }, { status: 401 });
+    if (uncheckedOrgs.has(tokenOrg) && url.pathname === "/api/v2/tokens/me") return Response.json({ message: "oops" }, { status: 500 });
     if (url.pathname === "/api/v2/users/me" && url.searchParams.get("expand") === "trustors" && !tok.startsWith("gat-t-")) {
       return Response.json({ id: genesys.user.id, trustors: TRUSTORS.map((o) => ({ id: o.id, enabled: true, organization: o })) });
     }
@@ -161,6 +171,8 @@ beforeEach(() => {
   refreshStatus = new Map();
   refreshLandsIn = new Map();
   lifetime = new Map();
+  rejectedOrgs = new Set();
+  uncheckedOrgs = new Set();
   genesys = new FakeGenesys();
   trusteeFake();
   genesys.install();
@@ -354,6 +366,49 @@ describe("orgs that trust the home org", () => {
     const tgw = await call(access_token, "whoami", { org: "TGW Logistics Group" });
     expect(tgw.isError).toBe(false);
     expect(tgw.text).toMatch(/^Org: TGW Logistics Group/);
+  });
+
+  it("says so when Genesys rejects an org's sign-in, in orgs, whoami and execute", async () => {
+    const s = await partnerSignIn();
+    rejectedOrgs = new Set(["org-tgw"]);
+    uncheckedOrgs = new Set(["org-a1-dev"]);
+    const rejected = "Genesys rejected the sign-in for org TGW Logistics Group (expired or revoked). Reconnect the connector to sign in again.";
+    const listed = await call(s.access_token, "orgs", {});
+    expect(listed.isError).toBe(false);
+    expect(listed.text).toContain("- TGW Logistics Group (org-tgw): sign-in rejected");
+    expect(listed.text).toContain("- BAWAG Group (org-bawag)\n");
+    expect(listed.text).toContain("- A1TelekomAustriaDEV (org-a1-dev): sign-in not checked");
+    expect(listed.text.endsWith(`\n\nCould not check whether Genesys still accepts the sign-in for org A1TelekomAustriaDEV: it did not answer in time, or answered with a server error.\n${rejected}`)).toBe(true);
+    expect(genesys.calls.filter((c) => c.method === "GET" && c.url.includes("/api/v2/tokens/me?preserveIdleTTL=true"))).toHaveLength(TRUSTORS.length + 1);
+    const unchecked = await call(s.access_token, "whoami", { org: "org-a1-dev" });
+    expect(unchecked.isError).toBe(false);
+    expect(unchecked.text).toContain("Could not check whether Genesys still accepts the sign-in for org A1TelekomAustriaDEV");
+    const who = await call(s.access_token, "whoami", { org: "tgw" });
+    expect(who.isError).toBe(true);
+    expect(who.text).toBe(`Org: TGW Logistics Group (org-tgw), region EU (Frankfurt), signed in as admin@example.com\n\n${rejected}`);
+    expect((await call(s.access_token, "whoami", { org: "BAWAG Group" })).text).not.toContain("rejected");
+    const run = await call(s.access_token, "execute", { code: "const r = await genesys.request({ method: 'GET', path: '/api/v2/routing/queues' }); return r.status;", org: "tgw" });
+    expect(run.isError).toBe(false);
+    expect(run.text).toContain("GET /api/v2/routing/queues → 401");
+    expect(run.text).toContain(`Note: ${rejected}`);
+    expect(run.text).toContain("Result:\n401");
+    expect((await call(s.access_token, "execute", { code: "return 1", org: "tgw" })).text).not.toContain("Note:");
+    const link = await call(s.access_token, "ui_link", { kind: "flow", id: "f1", org: "tgw" });
+    expect(link).toEqual({ isError: true, text: rejected });
+  });
+
+  it("hints at user-level permissions when an upload is refused with upload.permissions in a customer org", async () => {
+    const s = await partnerSignIn();
+    const code = `const r = await genesys.request({ method: "POST", path: "/uploads/v2/scripter", form: { file: { filename: "s.json", contentType: "application/json", text: "{}" }, fields: { scriptName: "S" } } });
+                  return r.body.code;`;
+    const inBawag = await call(s.access_token, "execute_write", { code, org: "BAWAG Group" });
+    expect(inBawag.text).toContain("POST /uploads/v2/scripter → 403");
+    expect(inBawag.text).toContain(
+      "Note: Through org trust you may only have group-level access; uploads need user-level permissions in the customer org. Ask the customer org's admin to grant them to the trustee user.",
+    );
+    const atHome = await call(s.access_token, "execute_write", { code });
+    expect(atHome.text).toContain('Result:\n"upload.permissions"');
+    expect(atHome.text).not.toContain("Note:");
   });
 
   it("collects none when TRUSTED_ORGS is off", async () => {

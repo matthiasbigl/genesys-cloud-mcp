@@ -217,7 +217,7 @@ describe("runInSandbox", () => {
       Deno: "undefined",
       Bun: "undefined",
       globalThisProcess: "undefined",
-      genesysKeys: ["request", "fetchSigned", "transfer", "handle", "paginate", "sleep"],
+      genesysKeys: ["request", "fetchSigned", "transfer", "handle", "paginate", "waitFor", "sleep"],
       consoleKeys: ["debug", "error", "info", "log", "warn"],
     });
   });

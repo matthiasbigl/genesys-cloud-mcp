@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { matchOperation as catalogMatch, pathWords } from "@/lib/catalog";
-import { createGenesysRequester, type MatchOperation, REQUEST_LIMITS } from "@/lib/genesys/request";
+import { type BeforeStateMode, createGenesysRequester, type MatchOperation, REQUEST_LIMITS } from "@/lib/genesys/request";
 import { executeCode } from "@/lib/mcp/execute";
 import type { AccessClaims } from "@/lib/session";
 import { FakeGenesys, resetState, setEnv } from "./oauth-helpers";
@@ -27,7 +27,9 @@ const genesys: Respond = (url, init) => {
   return Response.json({});
 };
 
-function setup(opts: { respond?: Respond; maxCalls?: number; maxBeforeStateBytes?: number; mode?: "read" | "write"; matchOperation?: MatchOperation } = {}) {
+function setup(
+  opts: { respond?: Respond; maxCalls?: number; maxBeforeStateBytes?: number; mode?: "read" | "write"; matchOperation?: MatchOperation; beforeState?: BeforeStateMode } = {},
+) {
   const lines: string[] = [];
   const fetchImpl = vi.fn(async (input: string | URL | Request, init?: RequestInit) => (opts.respond ?? genesys)(new URL(String(input)), init ?? {}));
   const requester = createGenesysRequester({
@@ -37,6 +39,7 @@ function setup(opts: { respond?: Respond; maxCalls?: number; maxBeforeStateBytes
     fetchImpl: fetchImpl as unknown as typeof fetch,
     maxCalls: opts.maxCalls,
     maxBeforeStateBytes: opts.maxBeforeStateBytes,
+    beforeState: opts.beforeState,
     pathWords: pathWords(),
     audit: { context: { tool: "execute_write", userId: "user-1", homeOrgId: "org-home" }, write: (l) => lines.push(l) },
   });
@@ -166,6 +169,41 @@ describe("before-state in execute_write", () => {
   });
 });
 
+describe("beforeState summary and off, for bulk changes", () => {
+  it("summary still reads, and counts, but keeps only the version and name", async () => {
+    const t = setup({ beforeState: "summary", maxCalls: 4 });
+    await t.requester.request({ method: "PUT", path: "/api/v2/routing/queues/q1", body: {} });
+    await t.requester.request({ method: "DELETE", path: "/api/v2/alerting/alerts/all" });
+    await t.requester.request({ method: "PUT", path: "/api/v2/routing/queues/q1", body: {} });
+    expect(t.sent().map((s) => s.split(" ")[0])).toEqual(["GET", "PUT", "DELETE", "PUT"]);
+    expect(t.requester.beforeStates.map((b) => b.before)).toEqual([
+      { version: 3, name: "Sales" },
+      "no before-state: no GET for this path",
+      "no before-state: skipped, this run reached its limit of 4 calls",
+    ]);
+  });
+
+  it("summary keeps what an object has of version and name, and nothing of anything else", async () => {
+    const t = setup({ beforeState: "summary", respond: (url, init) => ((init.method ?? "GET") !== "GET" ? Response.json({}) : Response.json(url.pathname.endsWith("q1") ? { id: "q1", secretish: "x" } : ["a"])) });
+    await t.requester.request({ method: "DELETE", path: "/api/v2/routing/queues/q1" });
+    await t.requester.request({ method: "DELETE", path: "/api/v2/routing/queues/q2" });
+    expect(t.requester.beforeStates.map((b) => b.before)).toEqual([{}, {}]);
+  });
+
+  it("off sends no GET and spends no call, but still lists each write", async () => {
+    const t = setup({ beforeState: "off", maxCalls: 2 });
+    await t.requester.request({ method: "PUT", path: "/api/v2/routing/queues/q1", body: {} });
+    await t.requester.request({ method: "PATCH", path: "/api/v2/users/u1", body: {} });
+    expect(t.sent().map((s) => s.split(" ")[0])).toEqual(["PUT", "PATCH"]);
+    expect(t.requester.calls.some((c) => c.beforeState)).toBe(false);
+    expect(t.requester.beforeStates.map((b) => [b.method, b.before])).toEqual([
+      ["PUT", "not read: beforeState off"],
+      ["PATCH", "not read: beforeState off"],
+    ]);
+    expect(t.audit().some((l) => l.beforeState)).toBe(false);
+  });
+});
+
 describe("before-state from execute", () => {
   beforeEach(() => {
     setEnv();
@@ -187,13 +225,32 @@ describe("before-state from execute", () => {
     expect(out.ok).toBe(true);
     expect(out.value).toEqual({
       r: { status: 200, body: { written: true }, headers: { "content-type": "application/json" } },
-      keys: ["fetchSigned", "handle", "paginate", "request", "sleep", "transfer"],
+      keys: ["fetchSigned", "handle", "paginate", "request", "sleep", "transfer", "waitFor"],
     });
     expect(out.beforeState).toEqual([{ method: "PUT", path: "/api/v2/routing/queues/q1", operationId: "putRoutingQueue", status: 200, before: QUEUE }]);
     expect(out.calls).toEqual([
       { method: "GET", path: "/api/v2/routing/queues/q1", status: 200, beforeState: true },
       { method: "PUT", path: "/api/v2/routing/queues/q1", status: 200 },
     ]);
+  });
+
+  it("comes back flat as method, path, status, version and name with beforeState summary", async () => {
+    const out = await executeCode(
+      session,
+      `await genesys.request({ method: "PUT", path: "/api/v2/routing/queues/q1", body: {} });
+       await genesys.request({ method: "DELETE", path: "/api/v2/alerting/alerts/all" });`,
+      "write",
+      undefined,
+      { beforeState: "summary" },
+    );
+    expect(out.beforeStateMode).toBe("summary");
+    expect(out.beforeState).toEqual([
+      { method: "PUT", path: "/api/v2/routing/queues/q1", status: 200, version: 3, name: "Sales" },
+      { method: "DELETE", path: "/api/v2/alerting/alerts/all", status: null, before: "no before-state: no GET for this path" },
+    ]);
+    const off = await executeCode(session, `await genesys.request({ method: "PUT", path: "/api/v2/routing/queues/q1", body: {} });`, "write", undefined, { beforeState: "off" });
+    expect(off.calls).toEqual([{ method: "PUT", path: "/api/v2/routing/queues/q1", status: 200 }]);
+    expect(off.beforeState).toHaveLength(1);
   });
 
   it("is kept when the code throws after the write", async () => {

@@ -337,7 +337,142 @@ describe("sleep", () => {
   });
 });
 
+describe("waitFor", () => {
+  /** A job that answers each state in turn, then the last one for ever. */
+  const job = (states: Record<string, unknown>[]): Respond => {
+    let n = 0;
+    return () => Response.json(states[Math.min(n++, states.length - 1)]);
+  };
+  const run = (respond: Respond, code: string, opts: { maxCalls?: number; timeoutMs?: number } = {}) => {
+    const t = setup({ mode: "read", respond, maxCalls: opts.maxCalls });
+    return { t, result: runInSandbox({ request: t.requester.request, code, timeoutMs: opts.timeoutMs }) };
+  };
+
+  it("polls until a terminal status and returns the last body, a poll per call", async () => {
+    const { t, result } = run(
+      job([{ status: "Registered" }, { status: "Started" }, { status: "Success", downloadUrl: "https://x" }]),
+      `return await genesys.waitFor({ path: "/api/v2/flows/export/jobs/j1", intervalMs: 10 })`,
+    );
+    expect((await result).value).toEqual({ status: "Success", downloadUrl: "https://x" });
+    expect(t.requester.calls.map((c) => `${c.method} ${c.path}`)).toEqual(Array(3).fill("GET /api/v2/flows/export/jobs/j1"));
+  });
+
+  it.each<[Record<string, unknown>, string]>([
+    [{ state: "FULFILLED" }, "analytics job"],
+    [{ state: "Succeeded" }, "audit query"],
+    [{ status: "Failed" }, "data table import"],
+    [{ state: "CANCELLED" }, "recording job"],
+    [{ status: "Complete" }, "bulk job"],
+    [{ succeeded: true, url: "https://x" }, "script upload"],
+    [{ succeeded: false, message: "invalid script" }, "failed script upload"],
+  ])("knows %j as done (%s)", async (last) => {
+    const { result } = run(job([{ state: "QUEUED", status: "InProgress" }, last]), `return await genesys.waitFor({ path: "/api/v2/flows/jobs/j1", intervalMs: 0 })`);
+    expect((await result).value).toEqual(last);
+  });
+
+  it("takes a done function and a query", async () => {
+    const { t, result } = run(
+      (url) => Response.json({ percentComplete: url.searchParams.get("n") === "1" ? 100 : 0 }),
+      `return await genesys.waitFor({ path: "/api/v2/outbound/contactlists/c1/importstatus", query: { n: 1 }, done: (b) => b.percentComplete === 100 })`,
+    );
+    expect((await result).value).toEqual({ percentComplete: 100 });
+    expect(String(t.fetchImpl.mock.calls[0]![0])).toContain("importstatus?n=1");
+  });
+
+  it("throws a clear error at timeoutMs, with the last state", async () => {
+    const { t, result } = run(job([{ status: "Started" }]), `try { await genesys.waitFor({ path: "/api/v2/flows/jobs/j1", intervalMs: 20, timeoutMs: 100 }) } catch (e) { return e.message }`);
+    expect((await result).value).toMatch(/^genesys\.waitFor: GET \/api\/v2\/flows\/jobs\/j1 was not done after \d+ polls in [\d.]+ s \(last state Started\)\. Return the job id and poll again in another run\.$/);
+    expect(t.requester.calls.length).toBeGreaterThan(1);
+    expect(t.requester.calls.length).toBeLessThanOrEqual(6);
+  });
+
+  it("never runs past the run's end, without timeoutMs", async () => {
+    const t0 = Date.now();
+    const { result } = run(job([{ status: "Started" }]), `try { await genesys.waitFor({ path: "/api/v2/flows/jobs/j1", intervalMs: 200 }) } catch (e) { return e.message }`, { timeoutMs: 2000 });
+    const r = await result;
+    expect(r.ok).toBe(true);
+    expect(r.value).toMatch(/was not done after/);
+    expect(Date.now() - t0).toBeLessThan(2000);
+  });
+
+  it("gives up on a poll still unanswered when the time is up, so the code can catch it", async () => {
+    let n = 0;
+    const hanging = async () => (++n === 1 ? { status: 200, body: { status: "Started" }, headers: {} } : new Promise(() => {}));
+    const t0 = Date.now();
+    const near = await runInSandbox({
+      request: hanging,
+      timeoutMs: 2500,
+      code: `try { await genesys.waitFor({ path: "/api/v2/flows/jobs/j1", intervalMs: 100 }) } catch (e) { return { message: e.message, at: Date.now() } }`,
+    });
+    expect(near.ok).toBe(true);
+    expect((near.value as { message: string }).message).toMatch(/was not done after 1 polls in 1\.\d s \(last state Started\)/);
+    expect((near.value as { at: number }).at - t0).toBeLessThan(2000);
+    expect(n).toBe(2);
+    n = 0;
+    const own = await runInSandbox({ request: hanging, code: `try { await genesys.waitFor({ path: "/api/v2/flows/jobs/j1", intervalMs: 0, timeoutMs: 300 }) } catch (e) { return e.message }` });
+    expect(own.value).toMatch(/was not done after 1 polls in 0\.3 s/);
+  });
+
+  it("sleeps no longer than the time left, and throws only once it is up", async () => {
+    const t0 = Date.now();
+    const { t, result } = run(job([{ status: "Started" }]), `try { await genesys.waitFor({ path: "/api/v2/flows/jobs/j1", timeoutMs: 500 }) } catch (e) { return e.message }`);
+    expect((await result).value).toMatch(/was not done after 1 polls in 0\.5 s/);
+    expect(Date.now() - t0).toBeGreaterThanOrEqual(480);
+    expect(Date.now() - t0).toBeLessThan(1500);
+    expect(t.requester.calls).toHaveLength(1);
+  });
+
+  it("counts against the call limit, and throws on an error answer or bad options", async () => {
+    const limited = run(job([{ status: "Started" }]), `try { await genesys.waitFor({ path: "/api/v2/flows/jobs/j1", intervalMs: 0 }) } catch (e) { return e.message }`, { maxCalls: 3 });
+    expect((await limited.result).value).toMatch(/3 API calls/);
+    const gone = run(() => Response.json({ message: "job not found" }, { status: 404 }), `try { await genesys.waitFor({ path: "/api/v2/flows/jobs/j1" }) } catch (e) { return e.message }`);
+    expect((await gone.result).value).toBe("genesys.waitFor: GET /api/v2/flows/jobs/j1 answered 404: job not found");
+    const bad = run(job([{}]), `const out = []; for (const o of [{}, { path: "/x", done: true }, { path: "/x", intervalMs: 6000 }, { path: "/x", timeoutMs: -1 }]) { try { await genesys.waitFor(o) } catch (e) { out.push(e.message) } } return out`);
+    expect((await bad.result).value).toEqual([
+      "genesys.waitFor: pass { path, query?, done?, intervalMs?, timeoutMs? }",
+      "genesys.waitFor: done must be a function (body) => boolean",
+      "genesys.waitFor: intervalMs must be a number from 0 to 5000",
+      "genesys.waitFor: timeoutMs must be a positive number",
+    ]);
+    expect(bad.t.requester.calls).toHaveLength(0);
+  });
+});
+
+describe("request headers", () => {
+  it("reads a data action's velocity template as text with Accept: text/plain", async () => {
+    const template = '{"query": "$esc.jsonString(${input.query})"}';
+    const t = setup({
+      mode: "read",
+      respond: (_url, init) =>
+        (init.headers as Record<string, string>).Accept === "text/plain"
+          ? new Response(template, { headers: { "content-type": "text/plain" } })
+          : Response.json({ message: "not acceptable", code: "not.acceptable", status: 406 }, { status: 406 }),
+    });
+    const r = await runInSandbox({
+      request: t.requester.request,
+      code: `const path = "/api/v2/integrations/actions/a1/templates/requesttemplate.vm";
+             const before = await genesys.request({ method: "GET", path });
+             const after = await genesys.request({ method: "GET", path, headers: { Accept: "text/plain" } });
+             return [before.status, after.status, after.body];`,
+    });
+    expect(r.value).toEqual([406, 200, template]);
+  });
+});
+
 describe("audit log", () => {
+  it("keeps the status of an answer whose body fails to arrive", async () => {
+    const broken = new ReadableStream({
+      start(c) {
+        c.enqueue(new TextEncoder().encode('{"code":'));
+        c.error(new TypeError("terminated"));
+      },
+    });
+    const { requester, audit } = setup({ mode: "read", respond: () => new Response(broken, { status: 401, headers: { "content-type": "application/json" } }) });
+    expect((await rejection(requester.request({ method: "GET", path: "/api/v2/users/abc" }))).message).toBe("network error calling Genesys Cloud");
+    expect(requester.calls[0]).toMatchObject({ status: 401, error: "network error calling Genesys Cloud" });
+    expect(audit()[0]).toMatchObject({ method: "GET", status: 401 });
+  });
+
   it("writes one line per call with who, where and what, never a body, query or header", async () => {
     const { requester, audit, lines } = setup();
     await requester.request({ method: "PATCH", path: "/api/v2/users/abc", query: { secretQuery: "q-value" }, body: { title: "body-value" } });
