@@ -133,6 +133,25 @@ describe("/mcp end to end", () => {
     expect(read.raw.body.result.content).toHaveLength(1);
   });
 
+  it("takes beforeState summary or off for bulk changes", async () => {
+    const tools = (await rpc("tools/list", {})).body.result.tools as { name: string; inputSchema: { properties: Record<string, { enum?: string[] }> } }[];
+    expect(tools.find((t) => t.name === "execute_write")!.inputSchema.properties.beforeState!.enum).toEqual(["full", "summary", "off"]);
+    const code = `await genesys.request({ method: "DELETE", path: "/api/v2/routing/queues/q1" }); return "deleted";`;
+    const summary = await call("execute_write", { code, beforeState: "summary" });
+    const blocks = summary.raw.body.result.content as { text: string }[];
+    expect(blocks[1]!.text).toMatch(/^beforeState \(summary\): the version and name/);
+    expect(JSON.parse(blocks[1]!.text.slice(blocks[1]!.text.indexOf("\n") + 1))).toEqual([
+      { method: "DELETE", path: "/api/v2/routing/queues/q1", status: 404, before: "no before-state: the GET answered 404" },
+    ]);
+    apiCalls.length = 0;
+    const off = await call("execute_write", { code, beforeState: "off" });
+    expect(apiCalls).toEqual(["DELETE /api/v2/routing/queues/q1"]);
+    expect((off.raw.body.result.content as { text: string }[])[1]!.text).toBe(
+      "beforeState: off. The server read nothing before the 1 PUT, PATCH and DELETE call(s) in this run, so there is no rollback data.",
+    );
+    expect((await call("execute_write", { code, beforeState: "sometimes" })).isError).toBe(true);
+  });
+
   it("never hands the Genesys token to sandboxed code", async () => {
     const run = await call("execute", {
       code: `return [typeof process, typeof fetch, typeof require, JSON.stringify(Object.keys(globalThis))];`,

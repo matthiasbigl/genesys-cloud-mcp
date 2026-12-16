@@ -52,6 +52,8 @@ Orgs you can work in:
 - TGW Logistics Group (org-tgw)
 ```
 
+It checks each org's sign-in with one `GET /api/v2/tokens/me`. An org whose token Genesys refuses is marked `: sign-in rejected`, and a line below the list says to reconnect.
+
 These tools take an optional `org` input: `execute`, `execute_write`, `whoami`, `request_secret` and `inspect_secret_ref`. Without it, a call acts in the home org. The server instructions tell the agent to keep passing the org you named on every call until you say otherwise, so *"let's work in BAWAG"* is enough.
 
 `org` is a name or an id. The server matches it in this order:

@@ -2,12 +2,13 @@ import type { AuthInfo, McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
 import { describeOperation, describeSchema, pathWords, searchOperations } from "@/lib/catalog";
 import { config } from "@/lib/config";
-import { type AuditContext, createGenesysRequester } from "@/lib/genesys/request";
+import { type AuditContext, BEFORE_STATE_MODES, type BeforeStateMode, createGenesysRequester } from "@/lib/genesys/request";
 import { ARCHITECT_FLOW_TYPES, type FlowInfo, UI_LINK_KIND_NAMES, UI_LINK_MAX_IDS, uiLinks } from "@/lib/genesys/ui-links";
 import { findRegion } from "@/lib/regions";
 import { inspectSecretRefTool, requestSecretTool } from "@/lib/secrets/tools";
 import type { AccessClaims } from "@/lib/session";
 import { executeCode, type ExecuteOutcome, matchOperation } from "./execute";
+import { signInRejected } from "./notes";
 import { actIn, orgChoices } from "./orgs";
 
 const MAX_TEXT = 24_000;
@@ -70,25 +71,56 @@ const BEFORE_STATE_HEADER =
   "To roll back, GET the object for its current version, then PUT the before state back with that version. " +
   "A DELETE cannot be truly undone: a recreated object gets a new id.";
 
+const BEFORE_STATE_SUMMARY_HEADER =
+  "beforeState (summary): the version and name of what each PUT, PATCH and DELETE replaced, read by the server with a GET just before it. " +
+  'No bodies, so nothing to roll back from; run with beforeState "full" for that.';
+
+/** The before-state block: the entries with their header, or for "off" one line saying nothing was read. */
+function beforeStateText(o: ExecuteOutcome): string {
+  if (o.beforeStateMode === "off") {
+    return `beforeState: off. The server read nothing before the ${o.beforeState.length} PUT, PATCH and DELETE call(s) in this run, so there is no rollback data.`;
+  }
+  return `${o.beforeStateMode === "summary" ? BEFORE_STATE_SUMMARY_HEADER : BEFORE_STATE_HEADER}\n${json(o.beforeState)}`;
+}
+
 function renderOutcome(s: AccessClaims, o: ExecuteOutcome) {
   const parts = [where(s)];
   if (o.calls.length) {
     parts.push(`API calls: ${o.calls.map((c) => `${c.method} ${c.path} → ${c.status ?? "failed"}${c.beforeState ? " (before-state read)" : ""}`).join("; ")}`);
   }
+  for (const note of o.notes) parts.push(`Note: ${note}`);
   if (o.logs.length) parts.push(`Logs:\n${o.logs.join("\n")}`);
   parts.push(o.ok ? `Result:\n${json(o.value ?? null)}` : `Error: ${o.error}`);
   const out = text(parts.join("\n\n"), !o.ok);
   // Its own block with its own cap (maxBeforeStateBytes), so neither it nor the result cuts the other.
-  if (o.beforeState.length) out.content.push({ type: "text", text: `${BEFORE_STATE_HEADER}\n${json(o.beforeState)}` });
+  if (o.beforeState.length) out.content.push({ type: "text", text: beforeStateText(o) });
   return out;
+}
+
+/**
+ * Whether Genesys refuses this org's token: one GET /api/v2/tokens/me, which leaves the token's
+ * idle timeout as it was. Any other answer, or no answer, counts as not refused.
+ */
+async function tokenRejected(s: AccessClaims, audit: AuditContext): Promise<boolean> {
+  const requester = createGenesysRequester({ session: s, mode: "read", matchOperation, pathWords: pathWords(), audit: { context: audit } });
+  try {
+    const { status } = await requester.request({ method: "GET", path: "/api/v2/tokens/me", query: { preserveIdleTTL: true } });
+    return status === 401;
+  } catch {
+    return false;
+  }
 }
 
 const CODE_HELP =
   "Write the body of an async JavaScript function; `return` the result. Call the API with " +
-  "`await genesys.request({ method, path, query, body })`, which resolves to `{ status, body, headers }`. " +
-  "path is a concrete /api/v2/... path from the catalog, query a flat object. " +
+  "`await genesys.request({ method, path, query, body, headers })`, which resolves to `{ status, body, headers }`. " +
+  "path is a concrete /api/v2/... path from the catalog, query a flat object, headers optional and only Accept, Accept-Language, If-Match, If-None-Match and Idempotency-Key " +
+  "(a data action's template, GET /api/v2/integrations/actions/{actionId}/templates/requesttemplate.vm, needs headers: { Accept: 'text/plain' }); a body that is not JSON comes back as a string. " +
   "`await genesys.paginate({ path, query, maxItems })` GETs every page (pageNumber/pageCount, nextUri or cursor) and returns the items; each page is a call. " +
-  "`await genesys.sleep(ms)` waits up to 5000 ms, for polling async jobs (analytics details jobs, audit queries, flow jobs). " +
+  "`await genesys.waitFor({ path, query, done, intervalMs, timeoutMs })` polls an async job (script upload status, flow import and export jobs, analytics and audit queries, data table jobs) with a GET every intervalMs (default 2000, at most 5000) " +
+  "until done(body) is true, and returns the last body; without done it stops at a terminal state or status (Complete, Completed, Success, Succeeded, Fulfilled, Failed, Failure, Cancelled, Error, Expired and the like) or a script upload's succeeded. " +
+  "Each poll is a call; it throws when timeoutMs passes and never runs past the run's end. " +
+  "`await genesys.sleep(ms)` waits up to 5000 ms. " +
   "`await genesys.fetchSigned(url)` GETs a presigned URL that a response earlier in the same run returned verbatim (Genesys or S3 host, no token sent); it resolves to `{ status, contentType, text }` or `{ ..., base64 }` for binary, up to 5 MB. " +
   "Examples: downloadUrl of GET /api/v2/flows/export/jobs/{jobId}, downloadURI of a data table export job, url of GET /api/v2/downloads/{id} with query issueRedirect=false (contact list export uri and script export url point there). " +
   "`await genesys.handle(url)` turns such a download URL into an opaque handle (valid 15 min, for you only) that execute_write's genesys.transfer can read in a later run, in another org. " +
@@ -104,9 +136,10 @@ const WRITE_HELP =
   "`await genesys.transfer({ from, to, headers, method })` streams a file server-side from a download URL to an upload URL (PUT by default, up to 50 MB unless configured), so the bytes never enter the sandbox; " +
   "both URLs must come from responses in this run, or from is a handle; headers passes x-amz-* and content-md5; it resolves to `{ status, bytes }`. " +
   "A run acts in one org only, so copying between orgs takes two runs. Example, an Architect flow from DEV to PROD: run 1 in DEV POSTs /api/v2/flows/export/jobs (a write in the catalog, so execute_write; execute can read a job already started), " +
-  "polls GET /api/v2/flows/export/jobs/{jobId} until downloadUrl is set, and returns genesys.handle(downloadUrl); run 2 in PROD (execute_write) POSTs /api/v2/flows/jobs, " +
-  "then transfer({ from: handle, to: presignedUrl, headers }) and polls GET /api/v2/flows/jobs/{jobId}. Data tables the same way: downloadURI of the export job, uploadURI with uploadHeaders of the import job. " +
+  "waits with genesys.waitFor on GET /api/v2/flows/export/jobs/{jobId} until its status is Success, and returns genesys.handle(downloadUrl); run 2 in PROD (execute_write) POSTs /api/v2/flows/jobs, " +
+  "then transfer({ from: handle, to: presignedUrl, headers }) and waits on GET /api/v2/flows/jobs/{jobId}. Data tables the same way: downloadURI of the export job, uploadURI with uploadHeaders of the import job. " +
   "Before each PUT, PATCH or DELETE the server GETs the same path and returns what was there in a separate beforeState section of the result (up to 50 KB in all); the code does not see it. " +
+  "Each such GET counts as a call. For bulk changes use the beforeState input: 'summary' gives only method, path, status, version and name per write (the GETs still count), 'off' reads nothing (no extra calls, no rollback data); 'full' is the default. " +
   "To roll back, GET the object for its current version (Genesys uses optimistic version numbers), then PUT the before state back with it. A DELETE cannot be truly undone: a recreated object gets a new id. " +
   "Writes that change roles, grants, OAuth clients, trusts, credentials, passwords, identity providers or org security settings are always refused.";
 
@@ -118,11 +151,16 @@ export function registerTools(server: McpServer): void {
     "whoami",
     {
       title: "Who and where am I",
-      description: "Shows which Genesys Cloud org, region and user this connection acts as (in the org you name, or your home org).",
+      description:
+        "Shows which Genesys Cloud org, region and user this connection acts as (in the org you name, or your home org), and whether Genesys still accepts the sign-in there.",
       inputSchema: z.object({ org: ORG_FIELD }),
       annotations: { readOnlyHint: true, openWorldHint: false },
     },
-    orgErrors(async ({ org }: { org?: string }, ctx) => text(where(sessionIn(ctx, org)))),
+    orgErrors(async ({ org }: { org?: string }, ctx) => {
+      const s = sessionIn(ctx, org);
+      if (await tokenRejected(s, auditFor(ctx, "whoami"))) return text(`${where(s)}\n\n${signInRejected(s.orgName)}`, true);
+      return text(where(s));
+    }),
   );
 
   server.registerTool(
@@ -130,15 +168,23 @@ export function registerTools(server: McpServer): void {
     {
       title: "Orgs this connection can work in",
       description:
-        "Lists the Genesys Cloud orgs this connection can act in: the home org and every customer org that trusts it (authorized the home org as a partner). Pass a name or id as org to execute, execute_write, whoami, request_secret or inspect_secret_ref; without org they act in the home org.",
+        "Lists the Genesys Cloud orgs this connection can act in: the home org and every customer org that trusts it (authorized the home org as a partner), and says where Genesys no longer accepts the sign-in. Pass a name or id as org to execute, execute_write, whoami, request_secret or inspect_secret_ref; without org they act in the home org.",
       inputSchema: z.object({}),
       annotations: { readOnlyHint: true, openWorldHint: false },
     },
     async (_args, ctx) => {
-      const choices = orgChoices(session(ctx));
-      const lines = choices.map((o) => `- ${o.name} (${o.id})${o.home ? ": home org, the default" : ""}`);
-      const tail = choices.length === 1 ? "\n\nNo other org trusts your home org, or none was collected at sign-in. Reconnect after a customer org authorizes yours." : "";
-      return text(`Orgs you can work in:\n${lines.join("\n")}${tail}`);
+      const home = session(ctx);
+      const audit = auditFor(ctx, "orgs");
+      const orgs = await Promise.all(
+        orgChoices(home).map(async (o) => {
+          const picked = actIn(home, o.id);
+          return { ...o, rejected: picked.ok && (await tokenRejected(picked.session, audit)) };
+        }),
+      );
+      const lines = orgs.map((o) => `- ${o.name} (${o.id})${o.home ? ": home org, the default" : ""}${o.rejected ? ": sign-in rejected" : ""}`);
+      const notes = orgs.filter((o) => o.rejected).map((o) => signInRejected(o.name));
+      const tail = orgs.length === 1 ? "\n\nNo other org trusts your home org, or none was collected at sign-in. Reconnect after a customer org authorizes yours." : "";
+      return text(`Orgs you can work in:\n${lines.join("\n")}${notes.length ? `\n\n${notes.join("\n")}` : ""}${tail}`);
     },
   );
 
@@ -209,12 +255,19 @@ export function registerTools(server: McpServer): void {
       {
         title: "Run code that may change data in Genesys Cloud",
         description: `Like execute, but operations that create, change or delete data are allowed. Acts with the person's full rights in that org: tell the person what will change before calling. ${CODE_HELP} ${WRITE_HELP} ${UPLOAD_HELP}`,
-        inputSchema: z.object({ code: z.string().min(1).max(50_000), org: ORG_FIELD }),
+        inputSchema: z.object({
+          code: z.string().min(1).max(50_000),
+          org: ORG_FIELD,
+          beforeState: z
+            .enum(BEFORE_STATE_MODES)
+            .optional()
+            .describe("What the server reads before each PUT, PATCH and DELETE: full (default), summary (version and name only) or off (nothing). For bulk changes use summary or off."),
+        }),
         annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
       },
-      orgErrors(async ({ code, org }: { code: string; org?: string }, ctx) => {
+      orgErrors(async ({ code, org, beforeState }: { code: string; org?: string; beforeState?: BeforeStateMode }, ctx) => {
         const s = sessionIn(ctx, org);
-        return renderOutcome(s, await executeCode(s, code, "write", auditFor(ctx, "execute_write")));
+        return renderOutcome(s, await executeCode(s, code, "write", auditFor(ctx, "execute_write"), { beforeState }));
       }),
     );
   }
@@ -242,6 +295,7 @@ export function registerTools(server: McpServer): void {
         const { status, body } = await requester.request({ method: "GET", path: "/api/v2/flows", query: { id: ids, pageSize: ids.length } }).catch((e: unknown) => {
           throw new OrgError(`Reading the flow types failed: ${e instanceof Error ? e.message : String(e)}. Pass flowType if you know it.`);
         });
+        if (status === 401) throw new OrgError(signInRejected(s.orgName));
         if (status >= 400) throw new OrgError(`Reading the flow types failed with status ${status}. Pass flowType if you know it.`);
         const entities = ((body as { entities?: { id: string; name?: string; type?: string }[] }).entities ?? []).filter((f) => f.type);
         return new Map(entities.map((f) => [f.id, { name: f.name, type: f.type } as FlowInfo]));

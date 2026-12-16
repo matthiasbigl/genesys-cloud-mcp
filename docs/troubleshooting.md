@@ -38,6 +38,7 @@ A sign-in must finish within 10 minutes, in the browser that started it (a cooki
 - An access token lives at most 1 hour, or less if the Genesys token inside expires sooner. The client refreshes it on its own, if Genesys issued a refresh token for the OAuth client.
 - A sign-in lasts at most 30 days, however often it is refreshed. In its last hour the server issues no new refresh token, so the client has to sign in again. Reconnect.
 - A refresh also fails when you were removed from an allowlist, when the Genesys token was revoked, or when the sealing key changed. Reconnect.
+- A run says `Note: Genesys rejected the sign-in for org <name> (expired or revoked)`: Genesys answered 401 (`bad.credentials`) to that org's token: it expired or was revoked, for example by the org's idle token timeout or a trust the customer withdrew. Reconnect. `orgs` shows which orgs are affected.
 
 ## The landing page says "Setup incomplete"
 
@@ -48,3 +49,7 @@ A required setting is missing or invalid, and the page names it. Set it and rede
 `execute` calls only operations the catalog marks read-only. The error names the operation and points to `execute_write`. Ten search endpoints, such as `POST /api/v2/groups/search`, lack a `:readonly` scope in the spec, so they need `execute_write` too.
 
 A Genesys 403 means the OAuth client's scopes or your role do not allow the call in that org.
+
+## An upload fails with `upload.permissions` in a customer org
+
+Through org trust you may hold only group-level access in the customer org, and uploads to `/uploads/v2/` (scripts, contact lists, prompts) need user-level permissions there. The run says so in a `Note:` line. Ask the customer org's admin to grant the permissions to your trustee user.

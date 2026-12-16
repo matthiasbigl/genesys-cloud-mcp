@@ -15,14 +15,15 @@ const INSTRUCTIONS =
   "without it, calls go to the home org. When the person says to work in an org, pass that org on every call until they say otherwise. " +
   "Each result starts with the org it ran in. Call whoami if unsure which org you are acting in. " +
   "When you tell the person about an object (a flow, trigger, rule set, script, queue and so on), give the ui_link: the tool returns the URL that opens it in Genesys Cloud. " +
-  "In code, genesys.paginate({ path, query, maxItems }) collects every page of a list, genesys.sleep(ms) (up to 5000 ms) waits while polling an async job, " +
+  "In code, genesys.paginate({ path, query, maxItems }) collects every page of a list, genesys.waitFor({ path, query, done, intervalMs, timeoutMs }) polls an async job until it is done, genesys.sleep(ms) (up to 5000 ms) waits, " +
   "and genesys.fetchSigned(url) downloads from a presigned URL an API response gave in the same run (uploads to one need execute_write). " +
   "To copy a file between orgs (an Architect flow from DEV to PROD), use two runs, since a run acts in one org: in the source org return genesys.handle(downloadUrl) " +
   "(GET /api/v2/flows/export/jobs/{id} gives downloadUrl), then in the target org with execute_write call genesys.transfer({ from: handle, to: presignedUrl, headers }) " +
   "(POST /api/v2/flows/jobs gives presignedUrl and headers; for data tables downloadURI, uploadURI and uploadHeaders). The file streams server-side and never reaches you. " +
   "A run makes up to 100 calls in 55 s and returns at most 100 KB: cut large data, such as an Architect flow configuration, down in code. " +
   "execute_write's result has a beforeState section: what each PUT, PATCH and DELETE replaced, read just before it. To roll back, GET the object for its current version and PUT the before state back with it; " +
-  "a DELETE cannot be truly undone, since a recreated object gets a new id. " +
+  "a DELETE cannot be truly undone, since a recreated object gets a new id. For bulk changes pass beforeState 'summary' (version and name only) or 'off' (no reads, no extra calls). " +
+  "A result with a Note line explains an answer, for example a sign-in Genesys rejected: tell the person. " +
   "Writes to roles, grants, OAuth clients, org trusts, credentials, passwords, identity providers and org security settings are always refused.";
 
 const mcp = createMcpHandler(registerTools, {

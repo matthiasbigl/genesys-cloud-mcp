@@ -18,6 +18,8 @@ export type CallLogEntry = {
   attempts: number;
   durationMs: number;
   error?: string;
+  /** The `code` of a Genesys error answer (status 400 or more), such as bad.credentials. */
+  code?: string;
   /** A GET the bridge sent on its own, before a PUT, PATCH or DELETE, to read what the write replaces. */
   beforeState?: true;
 };
@@ -27,6 +29,13 @@ export type CallLogEntry = {
  * and body of a GET on the same path just before it. before is a string when there is none to give.
  */
 export type BeforeState = { method: string; path: string; operationId: string; status: number | null; before: unknown };
+
+/**
+ * How much execute_write reads before each PUT, PATCH and DELETE. full: the object. summary: its
+ * version and name only, for bulk changes. off: nothing, so no GET and no call spent.
+ */
+export const BEFORE_STATE_MODES = ["full", "summary", "off"] as const;
+export type BeforeStateMode = (typeof BEFORE_STATE_MODES)[number];
 
 /** Who a run acts for, for the audit log. The org it acts in is the session's orgId. */
 export type AuditContext = { tool: string; userId: string; homeOrgId: string };
@@ -111,7 +120,18 @@ export const WRITE_DENYLIST = [
 ] as const;
 
 const RETRYABLE_STATUS = new Set([429, 503]);
-const SAFE_RESPONSE_HEADERS = ["content-type", "inin-correlation-id", "retry-after"] as const;
+const SAFE_RESPONSE_HEADERS = ["content-type", "inin-correlation-id", "retry-after", "etag"] as const;
+/**
+ * Request headers code may set: Accept, and the header parameters the spec declares that have
+ * nothing to do with sign-in. Authorization, cookies, Host and proxy headers are never passed.
+ */
+const REQUEST_HEADERS: Record<string, string> = {
+  accept: "Accept",
+  "accept-language": "Accept-Language",
+  "if-match": "If-Match",
+  "if-none-match": "If-None-Match",
+  "idempotency-key": "Idempotency-Key",
+};
 const UPLOAD_PREFIX = "/uploads/v2/";
 /** Writes whose target the bridge reads first, so the agent and the person can see what was there and put it back. */
 const BEFORE_STATE_METHODS = new Set(["PUT", "PATCH", "DELETE"]);
@@ -163,6 +183,7 @@ const RequestInput = z
       .optional(),
     body: z.unknown().optional(),
     form: FormInput.optional(),
+    headers: z.record(z.string().max(100), z.string().max(1024)).optional(),
   })
   .strict();
 
@@ -294,8 +315,22 @@ function issues(error: z.ZodError): string {
 
 function parseInput(input: unknown): ValidInput {
   const parsed = RequestInput.safeParse(input);
-  if (!parsed.success) fail(`Invalid genesys.request input (${issues(parsed.error)}). Expected { method, path, query?, body?, form? }.`, "invalid_input");
+  if (!parsed.success) fail(`Invalid genesys.request input (${issues(parsed.error)}). Expected { method, path, query?, body?, form?, headers? }.`, "invalid_input");
   return parsed.data;
+}
+
+/** The headers code asked for, by their canonical names; any header outside REQUEST_HEADERS is refused. */
+function requestHeaders(extra: Record<string, string> | undefined): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const [name, value] of Object.entries(extra ?? {})) {
+    const canonical = REQUEST_HEADERS[name.toLowerCase()];
+    if (!canonical) {
+      fail(`header ${name.slice(0, 100)} is not passed; genesys.request takes only ${Object.values(REQUEST_HEADERS).join(", ")}`, "header_not_allowed");
+    }
+    if (!/^[\t\x20-\x7e]*$/.test(value)) fail(`header ${canonical} must be printable ASCII on one line`, "header_not_allowed");
+    out[canonical] = value;
+  }
+  return out;
 }
 
 function encodeBody(method: string, body: unknown): string | undefined {
@@ -438,6 +473,30 @@ function parseBody(text: string, contentType: string): unknown {
   return text;
 }
 
+/** The `code` of a Genesys error body ({ message, code, status }), also when it came back as text. */
+function errorCode(body: unknown): string | undefined {
+  let value = body;
+  if (typeof value === "string") {
+    try {
+      value = JSON.parse(value);
+    } catch {
+      return undefined;
+    }
+  }
+  const code = value && typeof value === "object" ? (value as { code?: unknown }).code : undefined;
+  return typeof code === "string" && /^[\w.-]{1,100}$/.test(code) ? code : undefined;
+}
+
+/** What beforeState "summary" keeps of an object: its version and name, when it has them. */
+function versionAndName(body: unknown): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  if (!body || typeof body !== "object" || Array.isArray(body)) return out;
+  const { version, name } = body as Record<string, unknown>;
+  if (typeof version === "number" || typeof version === "string") out.version = version;
+  if (typeof name === "string") out.name = name;
+  return out;
+}
+
 /** Text when the bytes are UTF-8 without NUL characters, else base64. */
 function textOrBase64(bytes: Uint8Array): { text: string } | { base64: string } {
   try {
@@ -534,6 +593,8 @@ export function createGenesysRequester(opts: {
   handles?: { keys: Uint8Array[]; userId: string; homeOrgId: string };
   /** The most bytes one transfer moves (TRANSFER_MAX_MB). */
   transferMaxBytes?: number;
+  /** What execute_write reads before each PUT, PATCH and DELETE; full when not given. */
+  beforeState?: BeforeStateMode;
 }): GenesysRequester {
   const { session, mode, matchOperation } = opts;
   const fetchImpl = opts.fetchImpl ?? fetch;
@@ -542,6 +603,7 @@ export function createGenesysRequester(opts: {
   const words = opts.pathWords ?? new Set<string>();
   const calls: CallLogEntry[] = [];
   const beforeStates: BeforeState[] = [];
+  const beforeMode = opts.beforeState ?? "full";
   const beforeBudget = opts.maxBeforeStateBytes ?? REQUEST_LIMITS.maxBeforeStateBytes;
   let beforeBytes = 0;
   const seenUrls = new Set<string>();
@@ -605,11 +667,12 @@ export function createGenesysRequester(opts: {
   }
 
   async function send(input: unknown, line: Line): Promise<GenesysResponse> {
-    const { method, path, query, body, form } = parseInput(input);
+    const { method, path, query, body, form, headers: asked } = parseInput(input);
     line.method = method;
     line.path = auditPath(path, undefined, words);
     const pathProblem = validatePath(path);
     if (pathProblem) fail(`Invalid path "${path.slice(0, 200)}": ${pathProblem}`, "invalid_path");
+    const extraHeaders = requestHeaders(asked);
 
     const upload = path.startsWith(UPLOAD_PREFIX);
     let match: OperationMatch;
@@ -656,7 +719,7 @@ export function createGenesysRequester(opts: {
           await readBeforeState(before, path, r);
           t0 = performance.now();
         }
-        const response = await exchange(url, method, payload, match.readOnly, entry);
+        const response = await exchange(url, method, payload, match.readOnly, entry, extraHeaders);
         line.status = response.status;
         collectUrls(response.body, seenUrls);
         return response;
@@ -670,12 +733,20 @@ export function createGenesysRequester(opts: {
   }
 
   /** One HTTP exchange with the API, retried on 429 (and 503 for a read). Sets entry's attempts and status. */
-  async function exchange(url: URL, method: string, payload: string | FormData | undefined, readOnly: boolean, entry: CallLogEntry): Promise<GenesysResponse> {
+  async function exchange(
+    url: URL,
+    method: string,
+    payload: string | FormData | undefined,
+    readOnly: boolean,
+    entry: CallLogEntry,
+    extra: Record<string, string> = {},
+  ): Promise<GenesysResponse> {
     for (;;) {
       entry.attempts++;
       const headers: Record<string, string> = {
-        Authorization: `Bearer ${session.gat}`,
         Accept: "application/json",
+        ...extra,
+        Authorization: `Bearer ${session.gat}`,
       };
       if (typeof payload === "string") headers["Content-Type"] = "application/json";
       const timeout = AbortSignal.timeout(REQUEST_LIMITS.timeoutMs);
@@ -699,7 +770,9 @@ export function createGenesysRequester(opts: {
         fail(describeFetchError(error));
       }
       entry.status = response.status;
-      return { status: response.status, body: parseBody(text, response.headers.get("content-type") ?? ""), headers: safeHeaders(response.headers) };
+      const body = parseBody(text, response.headers.get("content-type") ?? "");
+      if (response.status >= 400) entry.code = errorCode(body);
+      return { status: response.status, body, headers: safeHeaders(response.headers) };
     }
   }
 
@@ -711,6 +784,10 @@ export function createGenesysRequester(opts: {
   function planBeforeState(method: string, path: string, write: OperationMatch): { state: BeforeState; get: OperationMatch; entry: CallLogEntry } | null {
     const state: BeforeState = { method, path, operationId: write.operationId, status: null, before: null };
     beforeStates.push(state);
+    if (beforeMode === "off") {
+      state.before = "not read: beforeState off";
+      return null;
+    }
     const get = matchOperation("GET", path);
     if (!get || get.template !== write.template) {
       state.before = "no before-state: no GET for this path";
@@ -738,7 +815,8 @@ export function createGenesysRequester(opts: {
     try {
       const response = await exchange(buildUrl(r.apiHost, path, undefined), "GET", undefined, true, entry);
       state.status = line.status = response.status;
-      state.before = response.status >= 400 ? `no before-state: the GET answered ${response.status}` : keepBefore(response.body);
+      const kept = beforeMode === "summary" ? versionAndName(response.body) : response.body;
+      state.before = response.status >= 400 ? `no before-state: the GET answered ${response.status}` : keepBefore(kept);
     } catch (error) {
       const message = redact(error instanceof GenesysRequestError ? error.message : "request failed", [session.gat]);
       entry.error = message;

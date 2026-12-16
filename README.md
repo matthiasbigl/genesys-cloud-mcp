@@ -42,8 +42,8 @@ return body.entities.filter((q) => q.memberCount === 0).map((q) => q.name);
 | `describe` | Gives an operation's parameters, body and response schema |
 | `execute` | Runs code that may call only read-only operations |
 | `execute_write` | Runs code that may also change data. Marked destructive, so clients can ask you first. Off with `ENABLE_WRITES=false` |
-| `orgs` | The orgs you can work in: your home org and every customer org that trusts it |
-| `whoami` | The org, region and person this connection acts as |
+| `orgs` | The orgs you can work in: your home org and every customer org that trusts it, and where Genesys no longer accepts the sign-in |
+| `whoami` | The org, region and person this connection acts as, and whether Genesys still accepts the sign-in |
 | `ui_link` | The web app link (Admin, Architect, Scripter) that opens a flow, trigger, rule set, script, queue or other object, so the agent hands you a clickable link |
 | `request_secret` | Gives you a link to type a secret (e.g. a CRM API key) that the agent never sees |
 | `inspect_secret_ref` | Shows a secret reference's name and expiry, never its value |
@@ -111,7 +111,7 @@ Functions run in Frankfurt (`fra1`, set in `vercel.json`), next to the Genesys E
 - **Access:** the agent works with your permissions in one org per connection. `execute` can only read; changes go through `execute_write`, which is marked destructive.
 - **The sandbox:** code runs in a fresh QuickJS WASM sandbox per call. It has no network, no file system and no token. Its only doors are `genesys.request()`, which checks the path, adds the token and enforces limits (55 s, 64 MB, 100 calls), `genesys.fetchSigned()`, which only follows a presigned URL that Genesys returned in the same run, and never sends a token, and `genesys.transfer()` (`execute_write` only), which streams a file from one such URL to another on the server, so the bytes never enter the sandbox.
 - **Never-allowed writes:** changes to roles and grants, OAuth clients, org trusts, integration credentials, passwords, identity providers and org security settings are refused before they reach Genesys, even in `execute_write`. `WRITE_DENY_EXTRA` adds to the list.
-- **Before-state:** before each PUT, PATCH or DELETE in `execute_write`, the server GETs the same path and gives back what was there beside the result, so you can see what changed and put it back. Nothing is stored. A DELETE cannot be truly undone: a recreated object gets a new id ([details](docs/tools.md#before-state)).
+- **Before-state:** before each PUT, PATCH or DELETE in `execute_write`, the server GETs the same path and gives back what was there beside the result, so you can see what changed and put it back. Nothing is stored. A DELETE cannot be truly undone: a recreated object gets a new id. For bulk changes the agent can ask for `summary` (version and name only) or `off` (no reads) ([details](docs/tools.md#before-state)).
 - **Audit log:** every call writes one JSON line to the server log (Vercel's logs): tool, user id, org ids, method, the path with ids as `:id`, status and time; for a transfer the two hosts and the source org. The GET before a write is marked as a before-state read. No bodies, query strings, headers, tokens, signed URLs or personal data.
 - **No stored state:** clients, codes and tokens are AES-256-GCM sealed into what the client holds. There is no database to leak.
 - **Secrets:** you type them on this server's page. The agent only handles a sealed reference, and the value is blanked out of everything it sees.
