@@ -125,13 +125,7 @@ const SAFE_RESPONSE_HEADERS = ["content-type", "inin-correlation-id", "retry-aft
  * Request headers code may set: Accept, and the header parameters the spec declares that have
  * nothing to do with sign-in. Authorization, cookies, Host and proxy headers are never passed.
  */
-const REQUEST_HEADERS: Record<string, string> = {
-  accept: "Accept",
-  "accept-language": "Accept-Language",
-  "if-match": "If-Match",
-  "if-none-match": "If-None-Match",
-  "idempotency-key": "Idempotency-Key",
-};
+const REQUEST_HEADERS = new Map(["Accept", "Accept-Language", "If-Match", "If-None-Match", "Idempotency-Key"].map((h) => [h.toLowerCase(), h]));
 const UPLOAD_PREFIX = "/uploads/v2/";
 /** Writes whose target the bridge reads first, so the agent and the person can see what was there and put it back. */
 const BEFORE_STATE_METHODS = new Set(["PUT", "PATCH", "DELETE"]);
@@ -323,9 +317,9 @@ function parseInput(input: unknown): ValidInput {
 function requestHeaders(extra: Record<string, string> | undefined): Record<string, string> {
   const out: Record<string, string> = {};
   for (const [name, value] of Object.entries(extra ?? {})) {
-    const canonical = REQUEST_HEADERS[name.toLowerCase()];
+    const canonical = REQUEST_HEADERS.get(name.toLowerCase());
     if (!canonical) {
-      fail(`header ${name.slice(0, 100)} is not passed; genesys.request takes only ${Object.values(REQUEST_HEADERS).join(", ")}`, "header_not_allowed");
+      fail(`header ${name.slice(0, 100)} is not passed; genesys.request takes only ${[...REQUEST_HEADERS.values()].join(", ")}`, "header_not_allowed");
     }
     if (!/^[\t\x20-\x7e]*$/.test(value)) fail(`header ${canonical} must be printable ASCII on one line`, "header_not_allowed");
     out[canonical] = value;
@@ -720,7 +714,6 @@ export function createGenesysRequester(opts: {
           t0 = performance.now();
         }
         const response = await exchange(url, method, payload, match.readOnly, entry, extraHeaders);
-        line.status = response.status;
         collectUrls(response.body, seenUrls);
         return response;
       });
@@ -728,6 +721,7 @@ export function createGenesysRequester(opts: {
       entry.error = redact(error instanceof GenesysRequestError ? error.message : "request failed", [session.gat]);
       throw error;
     } finally {
+      line.status = entry.status;
       entry.durationMs = Math.round(performance.now() - t0);
     }
   }
@@ -763,13 +757,13 @@ export function createGenesysRequester(opts: {
         await sleep(retryDelayMs(response.headers.get("retry-after")), opts.signal);
         continue;
       }
+      entry.status = response.status;
       let text: string;
       try {
         text = new TextDecoder().decode(await readCapped(response));
       } catch (error) {
         fail(describeFetchError(error));
       }
-      entry.status = response.status;
       const body = parseBody(text, response.headers.get("content-type") ?? "");
       if (response.status >= 400) entry.code = errorCode(body);
       return { status: response.status, body, headers: safeHeaders(response.headers) };
@@ -814,7 +808,7 @@ export function createGenesysRequester(opts: {
     const t0 = performance.now();
     try {
       const response = await exchange(buildUrl(r.apiHost, path, undefined), "GET", undefined, true, entry);
-      state.status = line.status = response.status;
+      state.status = response.status;
       const kept = beforeMode === "summary" ? versionAndName(response.body) : response.body;
       state.before = response.status >= 400 ? `no before-state: the GET answered ${response.status}` : keepBefore(kept);
     } catch (error) {
@@ -822,6 +816,7 @@ export function createGenesysRequester(opts: {
       entry.error = message;
       state.before = `no before-state: ${message}`;
     } finally {
+      line.status = entry.status;
       entry.durationMs = Math.round(performance.now() - t0);
       writeAudit("request", line, entry.durationMs);
     }

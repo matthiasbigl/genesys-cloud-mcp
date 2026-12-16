@@ -138,6 +138,16 @@ describe("createGenesysRequester", () => {
     },
   );
 
+  it("refuses a header named like an Object.prototype member, without using up a call", async () => {
+    const { requester, fetchImpl } = setup({ maxCalls: 1 });
+    for (const name of ["constructor", "toString", "hasOwnProperty", "valueOf"]) {
+      const headers = JSON.parse(`{${JSON.stringify(name)}: "x"}`) as Record<string, string>;
+      expect((await rejection(requester.request({ method: "GET", path: "/api/v2/users", headers }))).message).toMatch(/is not passed/);
+    }
+    expect(fetchImpl).not.toHaveBeenCalled();
+    expect((await requester.request({ method: "GET", path: "/api/v2/users", headers: { Accept: "application/json" } })).status).toBe(200);
+  });
+
   it("refuses a header value that is not one line of printable ASCII", async () => {
     const { requester, fetchImpl } = setup();
     for (const value of ["text/plain\r\nAuthorization: Bearer x", "té"]) {

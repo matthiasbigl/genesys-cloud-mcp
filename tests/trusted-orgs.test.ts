@@ -47,6 +47,8 @@ let refreshLandsIn: Map<string, string>;
 let lifetime: Map<string, number>;
 /** Orgs whose token Genesys answers with 401 bad.credentials, as after an expiry or a revoke. */
 let rejectedOrgs: Set<string>;
+/** Orgs whose token check (GET /api/v2/tokens/me) answers 500. */
+let uncheckedOrgs: Set<string>;
 
 function trusteeFake(): void {
   genesys.extra = (url, init) => {
@@ -73,9 +75,9 @@ function trusteeFake(): void {
     }
     if (!url.hostname.startsWith("api.")) return undefined;
     const tok = auth.slice("Bearer ".length);
-    if (rejectedOrgs.has(tok.startsWith("gat-t-") ? tok.slice(6).split(":")[0]! : "org-1")) {
-      return Response.json({ message: "bad credentials", code: "bad.credentials", status: 401 }, { status: 401 });
-    }
+    const tokenOrg = tok.startsWith("gat-t-") ? tok.slice(6).split(":")[0]! : "org-1";
+    if (rejectedOrgs.has(tokenOrg)) return Response.json({ message: "bad credentials", code: "bad.credentials", status: 401 }, { status: 401 });
+    if (uncheckedOrgs.has(tokenOrg) && url.pathname === "/api/v2/tokens/me") return Response.json({ message: "oops" }, { status: 500 });
     if (url.pathname === "/api/v2/users/me" && url.searchParams.get("expand") === "trustors" && !tok.startsWith("gat-t-")) {
       return Response.json({ id: genesys.user.id, trustors: TRUSTORS.map((o) => ({ id: o.id, enabled: true, organization: o })) });
     }
@@ -170,6 +172,7 @@ beforeEach(() => {
   refreshLandsIn = new Map();
   lifetime = new Map();
   rejectedOrgs = new Set();
+  uncheckedOrgs = new Set();
   genesys = new FakeGenesys();
   trusteeFake();
   genesys.install();
@@ -368,13 +371,18 @@ describe("orgs that trust the home org", () => {
   it("says so when Genesys rejects an org's sign-in, in orgs, whoami and execute", async () => {
     const s = await partnerSignIn();
     rejectedOrgs = new Set(["org-tgw"]);
+    uncheckedOrgs = new Set(["org-a1-dev"]);
     const rejected = "Genesys rejected the sign-in for org TGW Logistics Group (expired or revoked). Reconnect the connector to sign in again.";
     const listed = await call(s.access_token, "orgs", {});
     expect(listed.isError).toBe(false);
     expect(listed.text).toContain("- TGW Logistics Group (org-tgw): sign-in rejected");
     expect(listed.text).toContain("- BAWAG Group (org-bawag)\n");
-    expect(listed.text.endsWith(`\n\n${rejected}`)).toBe(true);
+    expect(listed.text).toContain("- A1TelekomAustriaDEV (org-a1-dev): sign-in not checked");
+    expect(listed.text.endsWith(`\n\nCould not check whether Genesys still accepts the sign-in for org A1TelekomAustriaDEV: it did not answer in time, or answered with a server error.\n${rejected}`)).toBe(true);
     expect(genesys.calls.filter((c) => c.method === "GET" && c.url.includes("/api/v2/tokens/me?preserveIdleTTL=true"))).toHaveLength(TRUSTORS.length + 1);
+    const unchecked = await call(s.access_token, "whoami", { org: "org-a1-dev" });
+    expect(unchecked.isError).toBe(false);
+    expect(unchecked.text).toContain("Could not check whether Genesys still accepts the sign-in for org A1TelekomAustriaDEV");
     const who = await call(s.access_token, "whoami", { org: "tgw" });
     expect(who.isError).toBe(true);
     expect(who.text).toBe(`Org: TGW Logistics Group (org-tgw), region EU (Frankfurt), signed in as admin@example.com\n\n${rejected}`);

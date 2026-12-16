@@ -69,13 +69,13 @@ Limits per run: 55 s, 64 MB of memory, 100 calls (4 at a time), 20 s per call, 1
 
 ```js
 const queues = await genesys.paginate({ path: "/api/v2/routing/queues", query: { pageSize: 100 }, maxItems: 500 });
-const job = await genesys.waitFor({ path: `/api/v2/flows/jobs/${jobId}` });
+const job = await genesys.waitFor({ path: `/api/v2/flows/export/jobs/${jobId}` });
 await genesys.sleep(2000);
-const file = await genesys.fetchSigned(job.body.downloadUrl);
+const file = await genesys.fetchSigned(job.downloadUrl);
 ```
 
 - `paginate({ path, query, maxItems })` GETs page after page and returns the items (`entities`, or the first list in the body) up to `maxItems` (default 1,000). It follows `cursor` in the body (sent back as the `cursor` query, as analytics job results and audit query results use it), then `nextUri`, then `pageNumber` below `pageCount`. Each page is a call. A page with status 400 or more throws.
-- `waitFor({ path, query, done, intervalMs, timeoutMs })` GETs `path` every `intervalMs` (default 2,000, at most 5,000) until `done(body)` is true, and returns that body. Without `done` it stops when the body's `state` or `status` is a terminal one, in any case and with or without `_`: Complete, Completed, PartialCompleted, Success, Succeeded, Fulfilled, Finished, Failed, Failure, PartialFailure, ValidationFailed, Error, InternalError, Cancelled, Canceled, Aborted, Terminated, Stopped or Expired. These are the catalog's values for flow import, export and validate jobs, analytics and audit queries, and data table, recording, knowledge and bulk jobs. A script upload's status (`GET /api/v2/scripts/uploads/{uploadId}/status`, with `succeeded` and `message`) is done when `succeeded` is true or a `message` says why not. Pass `done` for anything else, such as a contact list's `importstatus`. Each poll is a call, and a status of 400 or more throws. It throws when `timeoutMs` passes, and without it a second before the run's 55 s, naming the last state; return the job id and poll again in another run.
+- `waitFor({ path, query, done, intervalMs, timeoutMs })` GETs `path` every `intervalMs` (default 2,000, at most 5,000) until `done(body)` is true, and returns that body. Without `done` it stops when the body's `state` or `status` is a terminal one, in any case and with or without `_`: Complete, Completed, PartialCompleted, Success, Succeeded, Fulfilled, Finished, Failed, Failure, PartialFailure, ValidationFailed, Error, InternalError, Cancelled, Canceled, Aborted, Terminated, Stopped or Expired. These are the catalog's values for flow import, export and validate jobs, analytics and audit queries, and data table, recording, knowledge and bulk jobs. A script upload's status (`GET /api/v2/scripts/uploads/{uploadId}/status`, with `succeeded` and `message`) is done when `succeeded` is true or a `message` says why not. Pass `done` for anything else, such as a contact list's `importstatus`. Each poll is a call, and a status of 400 or more throws. It sleeps at most the time that is left, starts no poll past `timeoutMs` (without it, a second before the run's 55 s), and gives up on a poll still unanswered then; it throws naming the last state, so the code can return the job id and poll again in another run.
 - `sleep(ms)` waits up to 5,000 ms per call. It throws rather than run past the run's 55 s.
 - `handle(url)` seals a download URL that `fetchSigned` could GET into an opaque handle for `transfer` in a later run. See [moving a file between orgs](#moving-a-file-between-orgs).
 - `fetchSigned(url, { method, body, bodyBase64, contentType, headers })` fetches a presigned URL. The URL must have appeared, exactly as written, in a Genesys API response body earlier in the same run, and point at a Genesys host of the region or at AWS S3. No token or other credential header is sent; `headers` passes only `x-amz-*` and `content-md5`. It resolves to `{ status, contentType, text }`, or `base64` in place of `text` when the content is not UTF-8 text. 5 MB down, 1 MB up, each one a call. In `execute` it only GETs.
@@ -270,7 +270,7 @@ Links are on the region's apps host, `https://apps.<region>` (`apps.mypurecloud.
 
 ## orgs
 
-Lists the home org and every org that trusts it, collected at sign-in. With none, it says so and tells the agent to reconnect after a customer org authorizes yours. It checks each org's sign-in as `whoami` does, all at once; an org whose token Genesys refuses is marked `sign-in rejected`, with the note from [notes](#notes) below the list.
+Lists the home org and every org that trusts it, collected at sign-in. With none, it says so and tells the agent to reconnect after a customer org authorizes yours. It checks each org's sign-in as `whoami` does, all at once; an org whose token Genesys refuses is marked `sign-in rejected`, one it could not check `sign-in not checked`, each with its line below the list.
 
 ## whoami
 
@@ -278,7 +278,7 @@ Lists the home org and every org that trusts it, collected at sign-in. With none
 Org: Contoso (org-contoso), region EU (Frankfurt), signed in as you@contoso.example
 ```
 
-It checks the sign-in with one `GET /api/v2/tokens/me?preserveIdleTTL=true`, which leaves the token's idle timeout as it was. When Genesys answers 401, it adds `Genesys rejected the sign-in for org <name> (expired or revoked). Reconnect the connector to sign in again.` and marks the result as an error. `ui_link` says the same when its flow lookup gets 401.
+It checks the sign-in with one `GET /api/v2/tokens/me?preserveIdleTTL=true`, which leaves the token's idle timeout as it was, and waits at most 15 s for it, retries included. When Genesys answers 401, it adds `Genesys rejected the sign-in for org <name> (expired or revoked). Reconnect the connector to sign in again.` and marks the result as an error. With no answer in time or a server error it says it could not check, not that the sign-in was rejected. `ui_link` says the same when its flow lookup gets 401.
 
 ## request_secret and inspect_secret_ref
 

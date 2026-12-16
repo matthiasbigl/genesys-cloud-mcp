@@ -395,6 +395,33 @@ describe("waitFor", () => {
     expect(Date.now() - t0).toBeLessThan(2000);
   });
 
+  it("gives up on a poll still unanswered when the time is up, so the code can catch it", async () => {
+    let n = 0;
+    const hanging = async () => (++n === 1 ? { status: 200, body: { status: "Started" }, headers: {} } : new Promise(() => {}));
+    const t0 = Date.now();
+    const near = await runInSandbox({
+      request: hanging,
+      timeoutMs: 2500,
+      code: `try { await genesys.waitFor({ path: "/api/v2/flows/jobs/j1", intervalMs: 100 }) } catch (e) { return { message: e.message, at: Date.now() } }`,
+    });
+    expect(near.ok).toBe(true);
+    expect((near.value as { message: string }).message).toMatch(/was not done after 1 polls in 1\.\d s \(last state Started\)/);
+    expect((near.value as { at: number }).at - t0).toBeLessThan(2000);
+    expect(n).toBe(2);
+    n = 0;
+    const own = await runInSandbox({ request: hanging, code: `try { await genesys.waitFor({ path: "/api/v2/flows/jobs/j1", intervalMs: 0, timeoutMs: 300 }) } catch (e) { return e.message }` });
+    expect(own.value).toMatch(/was not done after 1 polls in 0\.3 s/);
+  });
+
+  it("sleeps no longer than the time left, and throws only once it is up", async () => {
+    const t0 = Date.now();
+    const { t, result } = run(job([{ status: "Started" }]), `try { await genesys.waitFor({ path: "/api/v2/flows/jobs/j1", timeoutMs: 500 }) } catch (e) { return e.message }`);
+    expect((await result).value).toMatch(/was not done after 1 polls in 0\.5 s/);
+    expect(Date.now() - t0).toBeGreaterThanOrEqual(480);
+    expect(Date.now() - t0).toBeLessThan(1500);
+    expect(t.requester.calls).toHaveLength(1);
+  });
+
   it("counts against the call limit, and throws on an error answer or bad options", async () => {
     const limited = run(job([{ status: "Started" }]), `try { await genesys.waitFor({ path: "/api/v2/flows/jobs/j1", intervalMs: 0 }) } catch (e) { return e.message }`, { maxCalls: 3 });
     expect((await limited.result).value).toMatch(/3 API calls/);
@@ -433,6 +460,19 @@ describe("request headers", () => {
 });
 
 describe("audit log", () => {
+  it("keeps the status of an answer whose body fails to arrive", async () => {
+    const broken = new ReadableStream({
+      start(c) {
+        c.enqueue(new TextEncoder().encode('{"code":'));
+        c.error(new TypeError("terminated"));
+      },
+    });
+    const { requester, audit } = setup({ mode: "read", respond: () => new Response(broken, { status: 401, headers: { "content-type": "application/json" } }) });
+    expect((await rejection(requester.request({ method: "GET", path: "/api/v2/users/abc" }))).message).toBe("network error calling Genesys Cloud");
+    expect(requester.calls[0]).toMatchObject({ status: 401, error: "network error calling Genesys Cloud" });
+    expect(audit()[0]).toMatchObject({ method: "GET", status: 401 });
+  });
+
   it("writes one line per call with who, where and what, never a body, query or header", async () => {
     const { requester, audit, lines } = setup();
     await requester.request({ method: "PATCH", path: "/api/v2/users/abc", query: { secretQuery: "q-value" }, body: { title: "body-value" } });

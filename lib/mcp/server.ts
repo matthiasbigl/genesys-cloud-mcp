@@ -8,8 +8,9 @@ import { findRegion } from "@/lib/regions";
 import { inspectSecretRefTool, requestSecretTool } from "@/lib/secrets/tools";
 import type { AccessClaims } from "@/lib/session";
 import { executeCode, type ExecuteOutcome, matchOperation } from "./execute";
-import { signInRejected } from "./notes";
+import { signInRejected, signInUnchecked } from "./notes";
 import { actIn, orgChoices } from "./orgs";
+import { checkSignIn } from "./sign-in";
 
 const MAX_TEXT = 24_000;
 
@@ -97,20 +98,6 @@ function renderOutcome(s: AccessClaims, o: ExecuteOutcome) {
   return out;
 }
 
-/**
- * Whether Genesys refuses this org's token: one GET /api/v2/tokens/me, which leaves the token's
- * idle timeout as it was. Any other answer, or no answer, counts as not refused.
- */
-async function tokenRejected(s: AccessClaims, audit: AuditContext): Promise<boolean> {
-  const requester = createGenesysRequester({ session: s, mode: "read", matchOperation, pathWords: pathWords(), audit: { context: audit } });
-  try {
-    const { status } = await requester.request({ method: "GET", path: "/api/v2/tokens/me", query: { preserveIdleTTL: true } });
-    return status === 401;
-  } catch {
-    return false;
-  }
-}
-
 const CODE_HELP =
   "Write the body of an async JavaScript function; `return` the result. Call the API with " +
   "`await genesys.request({ method, path, query, body, headers })`, which resolves to `{ status, body, headers }`. " +
@@ -119,7 +106,7 @@ const CODE_HELP =
   "`await genesys.paginate({ path, query, maxItems })` GETs every page (pageNumber/pageCount, nextUri or cursor) and returns the items; each page is a call. " +
   "`await genesys.waitFor({ path, query, done, intervalMs, timeoutMs })` polls an async job (script upload status, flow import and export jobs, analytics and audit queries, data table jobs) with a GET every intervalMs (default 2000, at most 5000) " +
   "until done(body) is true, and returns the last body; without done it stops at a terminal state or status (Complete, Completed, Success, Succeeded, Fulfilled, Failed, Failure, Cancelled, Error, Expired and the like) or a script upload's succeeded. " +
-  "Each poll is a call; it throws when timeoutMs passes and never runs past the run's end. " +
+  "Each poll is a call; it never sleeps or waits on a poll past timeoutMs or a second before the run's end, and then throws naming the last state, so the code can catch it and return the job id. " +
   "`await genesys.sleep(ms)` waits up to 5000 ms. " +
   "`await genesys.fetchSigned(url)` GETs a presigned URL that a response earlier in the same run returned verbatim (Genesys or S3 host, no token sent); it resolves to `{ status, contentType, text }` or `{ ..., base64 }` for binary, up to 5 MB. " +
   "Examples: downloadUrl of GET /api/v2/flows/export/jobs/{jobId}, downloadURI of a data table export job, url of GET /api/v2/downloads/{id} with query issueRedirect=false (contact list export uri and script export url point there). " +
@@ -158,7 +145,9 @@ export function registerTools(server: McpServer): void {
     },
     orgErrors(async ({ org }: { org?: string }, ctx) => {
       const s = sessionIn(ctx, org);
-      if (await tokenRejected(s, auditFor(ctx, "whoami"))) return text(`${where(s)}\n\n${signInRejected(s.orgName)}`, true);
+      const signIn = await checkSignIn(s, auditFor(ctx, "whoami"));
+      if (signIn === "rejected") return text(`${where(s)}\n\n${signInRejected(s.orgName)}`, true);
+      if (signIn === "unchecked") return text(`${where(s)}\n\n${signInUnchecked(s.orgName)}`);
       return text(where(s));
     }),
   );
@@ -178,11 +167,12 @@ export function registerTools(server: McpServer): void {
       const orgs = await Promise.all(
         orgChoices(home).map(async (o) => {
           const picked = actIn(home, o.id);
-          return { ...o, rejected: picked.ok && (await tokenRejected(picked.session, audit)) };
+          return { ...o, signIn: picked.ok ? await checkSignIn(picked.session, audit) : ("unchecked" as const) };
         }),
       );
-      const lines = orgs.map((o) => `- ${o.name} (${o.id})${o.home ? ": home org, the default" : ""}${o.rejected ? ": sign-in rejected" : ""}`);
-      const notes = orgs.filter((o) => o.rejected).map((o) => signInRejected(o.name));
+      const mark = { accepted: "", rejected: ": sign-in rejected", unchecked: ": sign-in not checked" };
+      const lines = orgs.map((o) => `- ${o.name} (${o.id})${o.home ? ": home org, the default" : ""}${mark[o.signIn]}`);
+      const notes = orgs.flatMap((o) => (o.signIn === "rejected" ? [signInRejected(o.name)] : o.signIn === "unchecked" ? [signInUnchecked(o.name)] : []));
       const tail = orgs.length === 1 ? "\n\nNo other org trusts your home org, or none was collected at sign-in. Reconnect after a customer org authorizes yours." : "";
       return text(`Orgs you can work in:\n${lines.join("\n")}${notes.length ? `\n\n${notes.join("\n")}` : ""}${tail}`);
     },

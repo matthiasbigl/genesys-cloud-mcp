@@ -115,6 +115,10 @@ const PRELUDE = String.raw`(function (hostCall, hostLog, maxResultChars, maxLogC
   const sleep = function sleep(ms) {
     return bridge("sleep", "sleep", ms);
   };
+  // A request the host gives up on at until (epoch ms): it resolves to null then, the call still counted.
+  function requestUntil(input, until) {
+    return bridge("requestUntil", "waitFor", { input: input, until: until });
+  }
   // "/api/v2/x?a=1&b=2" (or a full URL) to { path, query }; repeated keys become arrays.
   function splitUri(uri) {
     const noOrigin = replace(StringCtor(uri), /^https?:\/\/[^/]+/, "");
@@ -210,18 +214,26 @@ const PRELUDE = String.raw`(function (hostCall, hostLog, maxResultChars, maxLogC
     const started = now();
     // A second is left to the code, to return what it has.
     const stopAt = timeout === undefined || started + timeout > deadline - 1000 ? deadline - 1000 : started + timeout;
-    for (let polls = 1; ; polls++) {
-      const res = await request({ method: "GET", path: options.path, query: options.query });
+    let polls = 0;
+    let last;
+    const notDone = function () {
+      const state = stateOf(last);
+      return new ErrorCtor(
+        "genesys.waitFor: GET " + options.path + " was not done after " + polls + " polls in " + StringCtor(round((now() - started) / 100) / 10) + " s" +
+          (state === undefined ? "" : " (last state " + state + ")") + ". Return the job id and poll again in another run.",
+      );
+    };
+    for (;;) {
+      if (now() >= stopAt) throw notDone();
+      const res = await requestUntil({ method: "GET", path: options.path, query: options.query }, stopAt);
+      if (res === null) throw notDone();
+      polls++;
       if (res.status >= 400) throw failure(res, options.path, "waitFor");
-      if (done(res.body)) return res.body;
-      if (now() + interval >= stopAt) {
-        const state = stateOf(res.body);
-        throw new ErrorCtor(
-          "genesys.waitFor: GET " + options.path + " was not done after " + polls + " polls in " + StringCtor(round((now() - started) / 100) / 10) + " s" +
-            (state === undefined ? "" : " (last state " + state + ")") + ". Return the job id and poll again in another run.",
-        );
-      }
-      await sleep(interval);
+      last = res.body;
+      if (done(last)) return last;
+      const left = stopAt - now();
+      if (left <= 0) throw notDone();
+      await sleep(interval < left ? interval : left);
     }
   };
   const lock = (name, value) => define(globalThis, name, { value: freeze(value), writable: false, configurable: false, enumerable: false });
@@ -372,6 +384,22 @@ export async function runInSandbox(opts: {
     fetchSigned: opts.fetchSigned ?? (async () => Promise.reject(new Error("fetchSigned is not available here"))),
     transfer: opts.transfer ?? (async () => Promise.reject(new Error("transfer is not available here"))),
     handle: opts.handle ?? (async () => Promise.reject(new Error("handle is not available here"))),
+    requestUntil: async (input: unknown) => {
+      const { input: request, until } = (input ?? {}) as { input?: unknown; until?: unknown };
+      if (typeof until !== "number" || !Number.isFinite(until)) throw new TypeError("genesys.waitFor: invalid input");
+      const pending = opts.request(request);
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const late = new Promise<null>((resolve) => {
+        timer = setTimeout(() => resolve(null), Math.max(0, Math.min(until, deadline) - Date.now()));
+      });
+      // Past until the answer no longer matters; a late failure must not surface as an unhandled rejection.
+      pending.catch(() => {});
+      try {
+        return await Promise.race([pending, late]);
+      } finally {
+        clearTimeout(timer);
+      }
+    },
     sleep: async (ms: unknown) => {
       if (typeof ms !== "number" || !Number.isFinite(ms) || ms < 0) throw new TypeError("genesys.sleep: pass a number of milliseconds");
       if (ms > SANDBOX_LIMITS.maxSleepMs) throw new RangeError(`genesys.sleep: at most ${SANDBOX_LIMITS.maxSleepMs} ms per call`);

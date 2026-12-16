@@ -5,6 +5,11 @@ export function signInRejected(orgName: string): string {
   return `Genesys rejected the sign-in for org ${orgName} (expired or revoked). Reconnect the connector to sign in again.`;
 }
 
+/** When whoami or orgs could not get an answer from Genesys about the sign-in. */
+export function signInUnchecked(orgName: string): string {
+  return `Could not check whether Genesys still accepts the sign-in for org ${orgName}: it did not answer in time, or answered with a server error.`;
+}
+
 export const TRUST_UPLOAD_HINT =
   "Through org trust you may only have group-level access; uploads need user-level permissions in the customer org. " +
   "Ask the customer org's admin to grant them to the trustee user.";
