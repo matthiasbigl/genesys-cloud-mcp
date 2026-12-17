@@ -67,6 +67,8 @@ cursor://anysphere.cursor-mcp/oauth/callback
 cursor://anysphere.cursor-retrieval/oauth/
 ```
 
+The `http://localhost:` and `http://127.0.0.1:` prefixes also admit a native app that registers its address without a port, such as `http://127.0.0.1/callback` in OpenCode's client metadata document. At sign-in that address is then accepted on any port (RFC 8252, section 7.3).
+
 ## Fixed in code
 
 These are not settings: a run gets 55 seconds and 100 calls, `genesys.sleep` waits at most 5 seconds, uploads are at most 1 MB and responses 5 MB; an access token lives at most 1 hour, a sign-in at most 30 days, an authorization code 60 seconds, a sign-in in progress 10 minutes, a secret link 10 minutes, a transfer handle 15 minutes (or less when its URL expires sooner). Functions run in Frankfurt (`fra1`, in `vercel.json`).

@@ -44,7 +44,36 @@ export function isAllowedRedirectUri(uri: unknown, allowed: readonly string[]): 
   const canonical = url.href === uri || (url.pathname === "/" && !url.search && url.href === `${uri}/`);
   if (!canonical) return false;
   if (url.protocol === "javascript:" || url.protocol === "data:" || url.protocol === "file:" || url.protocol === "vbscript:") return false;
+  if (isPortlessLoopback(url)) {
+    // A native app registers its loopback address without a port and picks one at sign-in (RFC 8252, 7.3).
+    const probe = `http://${url.host}:1${uri.slice(`http://${url.host}`.length)}`;
+    return allowed.some((prefix) => matchesPrefix(probe, new URL(probe), prefix));
+  }
   return allowed.some((prefix) => matchesPrefix(uri, url, prefix));
+}
+
+function isPortlessLoopback(url: URL): boolean {
+  return url.protocol === "http:" && url.port === "" && (url.hostname === "localhost" || url.hostname === "127.0.0.1" || url.hostname === "[::1]");
+}
+
+/**
+ * Whether a requested redirect URI is one the client registered: the same
+ * string, or, for a loopback address registered without a port, that address
+ * on any port (RFC 8252, 7.3).
+ */
+export function redirectUriMatches(registered: readonly string[], requested: string): boolean {
+  if (registered.includes(requested)) return true;
+  let url: URL;
+  try {
+    url = new URL(requested);
+  } catch {
+    return false;
+  }
+  if (url.protocol !== "http:" || url.port === "") return false;
+  url.port = "";
+  if (!isPortlessLoopback(url)) return false;
+  if (registered.includes(url.href)) return true;
+  return url.pathname === "/" && !url.search && registered.includes(url.href.slice(0, -1));
 }
 
 /** The CSP form-action source that lets a form submission redirect to this URI. */

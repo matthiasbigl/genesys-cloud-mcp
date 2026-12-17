@@ -64,6 +64,17 @@ describe("client ID metadata documents", () => {
     expect(docFetches).toBe(1);
   });
 
+  it("accepts a native app's loopback address registered without a port, on any port", async () => {
+    doc = { client_id: CLIENT_ID, client_name: "Native", redirect_uris: ["http://127.0.0.1/callback", "http://localhost/callback"], token_endpoint_auth_method: "none" };
+    const redirect = "http://127.0.0.1:59105/callback";
+    expect((await authorizeWith(CLIENT_ID, redirect)).status).toBe(200);
+    const s = await signIn({ clientId: CLIENT_ID, redirectUri: redirect });
+    const res = await token({ grant_type: "authorization_code", code: s.code, redirect_uri: redirect, client_id: CLIENT_ID, code_verifier: s.verifier });
+    expect(res.status).toBe(200);
+    expect((await authorizeWith(CLIENT_ID, "http://127.0.0.1:59105/other")).status).toBe(400);
+    expect((await authorizeWith(CLIENT_ID, "http://192.168.1.5:59105/callback")).status).toBe(400);
+  });
+
   it("applies the redirect allowlist to the document's redirect URIs", async () => {
     const res = await authorizeWith(CLIENT_ID, "https://evil.example/cb");
     expect(res.status).toBe(400);
