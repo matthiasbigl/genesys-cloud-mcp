@@ -22,7 +22,7 @@ import {
   singleParams,
 } from "./http";
 import { resourceUrl } from "./metadata";
-import { describeRedirect, formActionSource, withParams } from "./redirect-uri";
+import { describeRedirect, formActionSource, redirectUriMatches, withParams } from "./redirect-uri";
 import { consumeOnce } from "./replay";
 import { identityStillAllowed, pickIdentity, readRefreshToken } from "./verify";
 
@@ -170,7 +170,7 @@ export function handleAuthorizeGet(request: Request): Promise<Response> {
 
     let redirectUri = params.redirect_uri;
     if (redirectUri === undefined && client.redirectUris.length === 1) redirectUri = client.redirectUris[0];
-    if (!redirectUri || !client.redirectUris.includes(redirectUri)) return errorPage("The app asked to return to an address it did not register.");
+    if (!redirectUri || !redirectUriMatches(client.redirectUris, redirectUri)) return errorPage("The app asked to return to an address it did not register.");
     if (params.state !== undefined && params.state.length > MAX_CLIENT_STATE) return errorPage("The request is too large.");
 
     const pending: Pending = {
@@ -434,7 +434,7 @@ async function issueTokens(cfg: Config, identity: Identity, gat: string, gatExp:
 
 async function clientAllowsRedirect(cfg: Config, clientId: string, redirectUri: string): Promise<boolean> {
   const client = await resolveClient(cfg, clientId);
-  return client !== null && client.redirectUris.includes(redirectUri);
+  return client !== null && redirectUriMatches(client.redirectUris, redirectUri);
 }
 
 async function authorizationCodeGrant(cfg: Config, form: URLSearchParams): Promise<Response> {
